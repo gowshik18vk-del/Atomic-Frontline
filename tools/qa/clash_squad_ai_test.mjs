@@ -185,7 +185,7 @@ async function runTests() {
     const parsedBody = JSON.parse(init.body);
     geminiCalls.push({ url, headers: init.headers, body: parsedBody });
 
-    if (String(url).includes('gemini-2.5-flash-preview-tts')) {
+    if (String(url).includes('tts')) {
       const voice = parsedBody?.generationConfig?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName;
       const pcm = Buffer.alloc(64, 1).toString('base64');
       return {

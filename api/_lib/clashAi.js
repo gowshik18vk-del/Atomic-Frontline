@@ -7,8 +7,8 @@ import { reconcileRouting } from '../../src/ai/clashRouting.js';
 import { inspectHmacToken, verifyFirebaseBearer } from './auth.js';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const DEFAULT_CONVERSE_MODEL = process.env.GEMINI_CONVERSE_MODEL || 'gemini-2.5-flash';
-const DEFAULT_TTS_MODEL = process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts';
+const DEFAULT_CONVERSE_MODEL = process.env.GEMINI_CONVERSE_MODEL || 'gemini-3.5-flash-lite';
+const DEFAULT_TTS_MODEL = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts';
 const MAX_REQUEST_BYTES = 2_500_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 24;
@@ -279,7 +279,7 @@ async function analyzePlayerInput({
           },
           required: ['hasSpeech', 'transcript', 'mode', 'targetIds'],
         },
-        thinkingConfig: { thinkingBudget: 0 },
+        ...(/2\.5/.test(DEFAULT_CONVERSE_MODEL) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     },
     apiKey,
@@ -370,7 +370,7 @@ async function generateTeammateReply({
       generationConfig: {
         temperature: 0.72,
         maxOutputTokens: 120,
-        thinkingConfig: { thinkingBudget: 0 },
+        ...(/2\.5/.test(DEFAULT_CONVERSE_MODEL) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     },
     apiKey,
@@ -400,7 +400,7 @@ async function synthesizeTeammateVoice({ apiKey, text, voiceName }) {
         contents: [
           {
             role: 'user',
-            parts: [{ text: `Say naturally over tactical squad radio: ${text}` }],
+            parts: [{ text: String(text || '').trim() }],
           },
         ],
         generationConfig: {
