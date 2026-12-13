@@ -582,7 +582,15 @@ export class ClashSquadVoiceClient {
     if (!turn) return null;
     const streamEntry = {
       kind: 'stream',
-      turn: { ...turn, _oddByte: null, _receivedAudio: false, _firstChunk: true, _ended: false },
+      turn: {
+        ...turn,
+        _oddByte: null,
+        _receivedAudio: false,
+        _firstChunk: true,
+        _ended: false,
+        _pendingDecodes: 0,
+        _scheduleChain: Promise.resolve(),
+      },
       chunks: [],
     };
     this._queue.push(streamEntry);
@@ -603,13 +611,32 @@ export class ClashSquadVoiceClient {
     targetEntry.turn._receivedAudio = true;
     const chunk = { audioBase64, mimeType, sampleRate };
     if (this._activeTurn === targetEntry && this.isPlaying) {
-      void this._scheduleStreamChunk(targetEntry.turn, chunk);
+      this._enqueueSerializedChunk(targetEntry, chunk);
     } else {
       targetEntry.chunks.push(chunk);
     }
   }
 
-  /** Mark a streamed turn as complete; plays fallback if no cloud audio chunks arrived. */
+  _enqueueSerializedChunk(entry, chunk) {
+    const turn = entry.turn;
+    turn._pendingDecodes += 1;
+    turn._scheduleChain = turn._scheduleChain
+      .then(() => this._scheduleStreamChunk(entry, chunk))
+      .catch(() => {})
+      .finally(() => {
+        turn._pendingDecodes = Math.max(0, turn._pendingDecodes - 1);
+        if (
+          this._activeTurn === entry &&
+          turn._ended &&
+          turn._pendingDecodes === 0 &&
+          this._activeSources.size === 0
+        ) {
+          this._completeActiveEntry(entry);
+        }
+      });
+  }
+
+  /** Mark a streamed turn as complete; waits for pending chunk decodes before finishing. */
   finishStreamTurn(turnId, fallbackText = '') {
     const targetEntry =
       (this._activeTurn?.kind === 'stream' && this._activeTurn.turn.turnId === turnId && this._activeTurn) ||
@@ -624,7 +651,7 @@ export class ClashSquadVoiceClient {
     if (this._activeTurn === targetEntry && this.isPlaying) {
       if (!targetEntry.turn._receivedAudio) {
         this._playFallbackSpeechOrPause(targetEntry.turn);
-      } else if (this._activeSources.size === 0) {
+      } else if (targetEntry.turn._pendingDecodes === 0 && this._activeSources.size === 0) {
         this._completeActiveEntry(targetEntry);
       }
     }
@@ -737,10 +764,11 @@ export class ClashSquadVoiceClient {
     return { audioBuffer, nextOdd: null };
   }
 
-  async _scheduleStreamChunk(turn, chunk) {
+  async _scheduleStreamChunk(entry, chunk) {
+    const turn = entry.turn;
     try {
       const ctx = await this._ensurePlaybackContext();
-      if (!this._activeTurn || this._activeTurn.turn !== turn) return;
+      if (this._activeTurn !== entry) return;
 
       const isFirst = !!turn._firstChunk;
       turn._firstChunk = false;
@@ -753,7 +781,10 @@ export class ClashSquadVoiceClient {
         oddCarry: turn._oddByte,
       });
       turn._oddByte = nextOdd;
-      if (!audioBuffer || !this._activeTurn || this._activeTurn.turn !== turn) return;
+      if (this._playbackCtx.state === 'suspended' || this._playbackCtx.state === 'interrupted') {
+        await this._playbackCtx.resume().catch(() => {});
+      }
+      if (!audioBuffer || this._activeTurn !== entry) return;
 
       const src = ctx.createBufferSource();
       src.buffer = audioBuffer;
@@ -763,11 +794,15 @@ export class ClashSquadVoiceClient {
       const startAt = Math.max(ctx.currentTime + 0.025, this._streamCursorTime || 0);
       this._streamCursorTime = startAt + audioBuffer.duration;
 
-      const entry = this._activeTurn;
       src.onended = () => {
         this._activeSources.delete(src);
         try { src.disconnect(); } catch {}
-        if (this._activeTurn === entry && entry.turn._ended && this._activeSources.size === 0) {
+        if (
+          this._activeTurn === entry &&
+          turn._ended &&
+          turn._pendingDecodes === 0 &&
+          this._activeSources.size === 0
+        ) {
           this._completeActiveEntry(entry);
         }
       };
@@ -789,13 +824,13 @@ export class ClashSquadVoiceClient {
       const pending = entry.chunks.splice(0);
       if (pending.length) {
         for (const chunk of pending) {
-          await this._scheduleStreamChunk(entry.turn, chunk);
+          this._enqueueSerializedChunk(entry, chunk);
         }
       }
       if (entry.turn._ended) {
         if (!entry.turn._receivedAudio) {
           this._playFallbackSpeechOrPause(entry.turn);
-        } else if (this._activeSources.size === 0) {
+        } else if (entry.turn._pendingDecodes === 0 && this._activeSources.size === 0) {
           this._completeActiveEntry(entry);
         }
       }

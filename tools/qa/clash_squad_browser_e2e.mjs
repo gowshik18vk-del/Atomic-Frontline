@@ -129,10 +129,12 @@ async function run() {
           { type: 'done', lastSpeakerId: 'niko', routingMode: 'squad' },
         ];
       } else if (/come to me/i.test(txt)) {
+        const chunkPcm = makeFakePcmBase64(260);
         lines = [
           { type: 'routing', transcript: txt, routing: { mode: 'single', targetIds: ['kiro'] }, commands: [{ targetId: 'kiro', action: 'follow' }] },
           { type: 'turn_start', turnId: 't-hero-1', teammateId: 'kiro', teammateName: 'Kiro', voiceName: 'Puck', text: 'Coming to you now.' },
-          { type: 'audio_chunk', turnId: 't-hero-1', teammateId: 'kiro', audioBase64: fakePcm, mimeType: 'audio/pcm;rate=24000', sampleRate: 24000 },
+          { type: 'audio_chunk', turnId: 't-hero-1', teammateId: 'kiro', audioBase64: chunkPcm, mimeType: 'audio/pcm;rate=24000', sampleRate: 24000 },
+          { type: 'audio_chunk', turnId: 't-hero-1', teammateId: 'kiro', audioBase64: chunkPcm, mimeType: 'audio/pcm;rate=24000', sampleRate: 24000 },
           { type: 'turn_end', turnId: 't-hero-1', teammateId: 'kiro', teammateName: 'Kiro', voiceName: 'Puck', text: 'Coming to you now.' },
           { type: 'done', lastSpeakerId: 'kiro', routingMode: 'single' },
         ];
@@ -230,9 +232,18 @@ async function run() {
     assert.deepEqual(rinRes.turns, ['rian']);
     assert.equal(rinRes.lastSpeaker, 'rian');
 
-    // NPC Movement Command ("Hero, come to me") -> Kiro walks toward the player even in Buy Phase
+    // NPC Movement Command ("Hero, come to me") + Real WebAudio Analyser check on streamed audio_chunks
     const moveRes = await page.evaluate(async () => {
       const g = window.__game;
+      const vc = g.clashAi.voiceClient;
+      const ctx = vc._playbackCtx;
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      vc._voiceLimiter.connect(analyser);
+      const timeData = new Float32Array(analyser.fftSize);
+      let maxSampledPeak = 0;
+      let sawActiveSource = false;
+
       const kiro = g.bots.find((b) => b.teammateId === 'kiro');
       const pPos = g.player.position;
       // Place Kiro 15m away so we can measure real NavMesh movement toward player
@@ -240,7 +251,15 @@ async function run() {
       kiro.agent?.teleport?.(kiro.position);
       const beforeDist = kiro.position.distanceTo(pPos);
       const res = await g.clashAi.sendTextQuery('Hero, come to me');
-      await new Promise((r) => setTimeout(r, 950));
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        if (vc._activeSources.size > 0) sawActiveSource = true;
+        analyser.getFloatTimeDomainData(timeData);
+        for (let j = 0; j < timeData.length; j++) {
+          const a = Math.abs(timeData[j]);
+          if (a > maxSampledPeak) maxSampledPeak = a;
+        }
+      }
       const afterDist = kiro.position.distanceTo(pPos);
       const kiroTag = document.querySelector('#clashSquadComms [data-mate-id="kiro"] .cs-mate-tag')?.textContent;
       return {
@@ -250,11 +269,15 @@ async function run() {
         beforeDist,
         afterDist,
         kiroTag,
+        sawActiveSource,
+        maxSampledPeak,
       };
     });
     assert.deepEqual(moveRes.turns, ['kiro']);
     assert.equal(moveRes.order, 'follow');
     assert.equal(moveRes.goal, 'follow_order');
+    assert.equal(moveRes.sawActiveSource, true, 'Streamed audio_chunk must schedule real WebAudio source nodes');
+    assert.ok(moveRes.maxSampledPeak > 0.01, `Expected real audible signal from streamed chunks, got peak=${moveRes.maxSampledPeak}`);
     assert.ok(moveRes.afterDist < moveRes.beforeDist - 1.5, `Expected Kiro to move closer: before=${moveRes.beforeDist}, after=${moveRes.afterDist}`);
 
     // Squad-wide query
