@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, resolve } from 'node:path';
 import { OAuth2Client } from 'google-auth-library';
+import { handleClashAiConverse, handleClashAiStatus } from '../api/_lib/clashAi.js';
 const PORT = Number(process.env.PORT || 8081);
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID;
 const FIREBASE_API_KEY = process.env.VITE_FIREBASE_API_KEY || '';
@@ -318,6 +319,12 @@ async function requireAuthenticatedUser(req) {
 export async function handleApi(req, res) {
   const parsedUrl = new URL(req.url, 'http://localhost');
   const pathname = parsedUrl.pathname;
+  if (pathname === '/api/clash-ai/status') {
+    return handleClashAiStatus(req, res);
+  }
+  if (pathname === '/api/clash-ai/converse') {
+    return handleClashAiConverse(req, res);
+  }
   if (req.method === 'GET' && pathname === '/api/builds/local') {
     const slots = ['android', 'pc-installer', 'pc-portable'];
     const result = {};

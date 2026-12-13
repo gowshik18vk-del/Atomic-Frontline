@@ -370,6 +370,12 @@ export class TouchControls {
 
     // Microphone toggle button
     bindBtn('#touchMic', () => {
+      if (game.mode?.clashSquad && game.clashAi?.active) {
+        void game.clashAi.toggleMute().then((unmuted) => {
+          this.el.querySelector('#touchMic')?.classList.toggle('active', !!unmuted);
+        });
+        return;
+      }
       game.multiplayer?.voice?.();
       setTimeout(() => {
         const on = !!game.multiplayer?.mic;

@@ -26,6 +26,7 @@ export const DEFAULT_BINDINGS = {
   scoreboard: ['Tab'],
   gunsmith: ['KeyT'],
   laser: ['KeyL'],
+  clashVoice: ['KeyK'],
   fire: ['Mouse0'],
   aim: ['Mouse2'],
 };

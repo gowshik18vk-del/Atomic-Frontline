@@ -546,6 +546,7 @@ async function bootGame(userChoice) {
       // won mid-descent). Without this the skydive state survives the boundary and hijacks the
       // next match (see Game.startMatch).
       game.airdrop?.cancel?.();
+      game.clashAi?.voiceClient?.stopMic?.();
       game.paused = true;
       game.input.unlock();
       game.hud.banner(
@@ -567,6 +568,7 @@ async function bootGame(userChoice) {
       setTimeout(() => {
         if (game.matchEndToken !== endToken) return;
         game.started = false;
+        game.clashAi?.deactivate?.();
         game.airdrop?.cancel?.();
         game.mapLoot?.reset?.();
         game.zoneCircle?.stop?.();

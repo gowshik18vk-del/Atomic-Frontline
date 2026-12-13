@@ -132,9 +132,23 @@ export class Match {
       for (const botTeam of assignments) g.addBot(botTeam);
       g.hud.setBRStats?.(g.actors.length, 0);
     } else if (def.clashSquad && !hasHumanEnemies) {
-      const needAllies = Math.max(0, 3 - onlineAllies);
-      for (let i = 0; i < needAllies; i++) g.addBot(0);
-      for (let i = 0; i < 4; i++) g.addBot(1);
+      const roster = g.clashAi?.getTeammates?.() || [];
+      const needAllies = !online ? 4 : Math.max(0, 4 - onlineAllies);
+      const reservedNames = new Set(roster.map((t) => t.name.toLowerCase()));
+      for (let i = 0; i < needAllies; i++) {
+        const ally = g.addBot(0);
+        const tm = roster[i];
+        if (ally && tm) {
+          ally.teammateId = tm.id;
+          ally.name = tm.name;
+        }
+      }
+      for (let i = 0; i < 4; i++) {
+        const enemy = g.addBot(1);
+        if (enemy && reservedNames.has(enemy.name?.toLowerCase())) {
+          enemy.name = `Hostile-${i + 1}`;
+        }
+      }
     } else if (def.teams && !hasHumanEnemies) {
       const per = Math.max(1, Math.min(8, count));
       const needAllies = Math.max(0, per - 1 - onlineAllies);
@@ -369,6 +383,8 @@ export class Match {
     if (victim === g.player) { this.streak = 0; hud.streak(0); this.revengeTarget = killer && killer !== victim ? killer : null; }
     hud.killfeed(killer && killer !== victim ? killer : null, victim, weaponName, info.headshot, killer === g.player || victim === g.player, info.type);
     if (mode.clashSquad) {
+      g.clashAi?.onKill?.(victim, killer, info);
+      g.clashAi?.ui?.renderState?.(g.clashAi.getSnapshot());
       this._checkClashRound();
       g.hud.setClashShop?.(this.clashPhase === 'buy', this.clashCoins, this.clashTimer, this.clashRound, mode.score);
       return;
@@ -465,6 +481,7 @@ export class Match {
     this.clashTimer = 90;
     this.game.hud.setClashShop?.(false, this.clashCoins, this.clashTimer, this.clashRound, this.game.mode.score);
     this.game.hud.banner(`ROUND ${this.clashRound}`, 'ENGAGE · ELIMINATE THE OPPOSING SQUAD', 2.4, 'enemy');
+    this.game.clashAi?.onPhaseChange?.('live', this.clashRound);
   }
 
   _checkClashRound() {
@@ -478,6 +495,7 @@ export class Match {
     const g = this.game;
     this.clashPhase = 'break';
     this.clashTimer = 3;
+    g.clashAi?.onPhaseChange?.('break', this.clashRound);
     if (winner != null) {
       g.mode.score[winner]++;
       this.clashCoins += winner === 0 ? 300 : 200;
@@ -502,6 +520,7 @@ export class Match {
     this.clashTimer = g.mode.buyPhaseSeconds;
     g.hud.setClashShop?.(true, this.clashCoins, this.clashTimer, this.clashRound, g.mode.score);
     g.hud.banner(`ROUND ${this.clashRound}`, 'BUY PHASE · SELECT YOUR WEAPON', 2.2, 'ally');
+    g.clashAi?.onRoundStart?.(this.clashRound);
   }
 }
 

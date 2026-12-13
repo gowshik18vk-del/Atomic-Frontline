@@ -30,6 +30,8 @@ import { Navigation } from './bots/Navigation.js';
 import { Match, resolveModeKey } from './Match.js';
 import { HUD } from '../ui/HUD.js';
 import { VirtualCursor } from '../ui/VirtualCursor.js';
+import { ClashSquadCoordinator } from '../ai/ClashSquadCoordinator.js';
+import { ClashSquadCommsUI } from '../ui/ClashSquadCommsUI.js';
 import { HudLayoutManager } from './HudLayout.js';
 import { HudLayoutApplier } from './HudLayoutApplier.js';
 import { DEG, clamp, rand } from '../core/MathUtil.js';
@@ -183,6 +185,9 @@ export class Game {
     this.botOcclusion = new BotOcclusion(this);
     this.hud = new HUD(this);
     this.hud.show(false);
+    this.clashAi = new ClashSquadCoordinator(this);
+    this.clashCommsUi = new ClashSquadCommsUI(this.hud.root, this.clashAi);
+    this.clashAi.attachUI(this.clashCommsUi);
     // ---------------------------------------------------------------- in-match cursor + custom HUD
     // The virtual cursor keeps pointer lock (so camera look never breaks) while still allowing HUD clicks.
     this.virtualCursor = new VirtualCursor({ element: this.canvas, settings: s });
@@ -624,6 +629,7 @@ export class Game {
    */
   enterLobbyView() {
     const p = this.player;
+    this.clashAi?.deactivate?.();
     if (!p) return;
     this.cinematicOverview?.stop?.();
     p.spawn(new THREE.Vector3(0, 0, 0), 0);
@@ -663,7 +669,11 @@ export class Game {
     this.lootDrops?.reset();
     this.inventorySystem?.reset();
     this.mapLoot?.populate?.(this.selectedMap);
+    this.clashAi?.deactivate?.();
     this.match.start(mode);
+    if (this.mode?.clashSquad) {
+      this.clashAi?.activate?.();
+    }
     // Wave progression belongs to the Warzone (airdrop) map only. Running it in classic modes corrupted them:
     // a 1v1 Duel turned into 1v7 after the first kill, and Dockyard TDM counted friendly bots as "hostiles".
     if (isBattleRoyaleMap(this.selectedMap)) this.spawnManager?.reset();
@@ -1211,6 +1221,9 @@ export class Game {
           if (inp.justPressed('armor')) this.inventorySystem?.startUse('armor');
         }
         if (inp.justPressed('map')) this.hud?.toggleTacticalMap?.();
+        if (this.mode?.clashSquad && inp.justPressed('clashVoice')) {
+          void this.clashAi?.toggleMute?.();
+        }
         if (p.health < 35) {
           this._hb = (this._hb ?? 0) - dt;
           if (this._hb <= 0) { this.audio.heartbeat(1 - p.health / 50); this._hb = 0.55 + p.health / 70; }
