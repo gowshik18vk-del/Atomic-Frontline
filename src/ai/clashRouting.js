@@ -12,10 +12,69 @@ import { CLASH_VOICE_DEFAULTS, SQUAD_ADDRESS_PHRASES } from '../config/clashAiSq
 
 const FOLLOW_UP_SIGNALS = [
   'yes', 'yeah', 'yep', 'no', 'nope', 'okay', 'ok', 'copy', 'roger', 'thanks', 'thank you',
-  'got it', 'go ahead', 'stay here', 'follow me', 'cover me', 'watch out', 'push', 'fall back',
-  'behind you', 'right there', 'on me', 'what about', 'how about', 'why', 'where', 'when',
-  'how much', 'how many', 'are you sure', 'really', 'same', 'do that', 'help', 'revive',
+  'got it', 'go ahead', 'stay here', 'follow me', 'come to me', 'come here', 'cover me',
+  'watch out', 'push', 'fall back', 'behind you', 'right there', 'on me', 'what about',
+  'how about', 'why', 'where', 'when', 'how much', 'how many', 'are you sure', 'really',
+  'same', 'do that', 'help', 'revive', 'hold here', 'rush',
 ];
+
+export const VALID_NPC_ACTIONS = new Set(['follow', 'hold', 'push', 'cover', 'free']);
+
+const COMMAND_RULES = [
+  {
+    action: 'free',
+    re: /\b(free to engage|do your thing|patrol|roam|spread out|split up|at ease|cancel order|never\s*mind|move freely|release)\b/i,
+  },
+  {
+    action: 'follow',
+    re: /\b(come\s+(?:right\s+|over\s+)?(?:to\s+me|here|with\s+me)|get\s+(?:over\s+here|to\s+me)|move\s+to\s+me|run\s+to\s+me|follow\s+me|stick\s+with\s+me|stay\s+with\s+me|stay\s+(?:by|beside|close\s+to)\s+me|on\s+me|back\s+me\s+up|cover\s+me|with\s+me|rally(?:\s+on\s+me)?|regroup(?:\s+on\s+me)?|need\s+you\s+(?:here|with\s+me|on\s+me))\b/i,
+  },
+  {
+    action: 'cover',
+    re: /\b(take\s+cover|get\s+(?:in\s+cover|to\s+cover|down)|fall\s+back|retreat|pull\s+back|get\s+back|back\s+off)\b/i,
+  },
+  {
+    action: 'hold',
+    re: /\b(hold(?:\s+(?:here|there|this|that|position|your\s+ground|angle|site|still))?|stay\s+(?:here|there|put|down)|wait\s+(?:here|there)|stop(?:\s+moving)?|freeze|guard\s+(?:here|this|that)|defend\s+(?:here|this))\b/i,
+  },
+  {
+    action: 'push',
+    re: /\b(push(?:\s+(?:up|forward|mid|them|in|now))?|attack|rush|advance|charge|move\s+(?:up|forward|in)|go\s+(?:forward|get\s+them|after\s+them)|hunt|flank)\b/i,
+  },
+];
+
+/**
+ * Extract structured NPC squad orders from a player utterance and resolved routing.
+ * Returns e.g. [{ targetId: 'kiro', action: 'follow' }].
+ */
+export function extractNpcCommands(transcript, routing, teammates = [], llmCommand = 'none') {
+  const norm = normalizeSpeechText(transcript);
+  let action = null;
+
+  for (const rule of COMMAND_RULES) {
+    if (rule.re.test(norm)) {
+      action = rule.action;
+      break;
+    }
+  }
+
+  const normalizedLlmCmd = String(llmCommand || '').toLowerCase().trim();
+  if (!action && VALID_NPC_ACTIONS.has(normalizedLlmCmd)) {
+    action = normalizedLlmCmd;
+  }
+
+  if (!action) return [];
+
+  let orderTargetIds = Array.isArray(routing?.targetIds) ? [...routing.targetIds] : [];
+  // For squad-wide commands ("Everyone, come to me"), move all teammates even if only 2 speak.
+  if (routing?.mode === 'squad' && Array.isArray(teammates) && teammates.length) {
+    orderTargetIds = teammates.map((t) => t.id);
+  }
+  if (!orderTargetIds.length) return [];
+
+  const unique = [...new Set(orderTargetIds)];
+  return unique.map((targetId) => ({ targetId, action }));
+}
 
 export function normalizeSpeechText(text) {
   return String(text || '')

@@ -26,25 +26,25 @@ export const DEFAULT_CLASH_TEAMMATES = Object.freeze([
   {
     id: 'arin',
     name: 'Arin',
-    aliases: ['arin', 'aaron', 'erin', 'aren', 'arun', 'aryan', 'orin', 'arin\'s', 'aaron\'s'],
+    aliases: ['arin', 'aaron', 'erin', 'aren', 'aron', 'arun', 'aryan', 'orin', 'airan', 'arin\'s', 'aaron\'s'],
     voiceName: 'Zephyr',
   },
   {
     id: 'kiro',
     name: 'Kiro',
-    aliases: ['kiro', 'kero', 'hero', 'kyro', 'keero', 'cairo', 'kylo', 'kiro\'s', 'kiros'],
+    aliases: ['kiro', 'kero', 'hero', 'hiro', 'kyro', 'keero', 'kiroh', 'cairo', 'kylo', 'kiro\'s', 'kiros', 'hero\'s'],
     voiceName: 'Puck',
   },
   {
     id: 'niko',
     name: 'Niko',
-    aliases: ['niko', 'nico', 'neko', 'nikko', 'nicolas', 'niko\'s', 'nico\'s'],
+    aliases: ['niko', 'nico', 'neko', 'neeko', 'nikko', 'nicko', 'nicolas', 'niko\'s', 'nico\'s'],
     voiceName: 'Charon',
   },
   {
     id: 'rian',
     name: 'Rian',
-    aliases: ['rian', 'ryan', 'rayan', 'rien', 'reyn', 'ian', 'rian\'s', 'ryan\'s'],
+    aliases: ['rian', 'rin', 'ren', 'ryan', 'rayan', 'rhian', 'rain', 'reon', 'rien', 'reyn', 'ryann', 'ian', 'rian\'s', 'ryan\'s', 'rin\'s'],
     voiceName: 'Fenrir',
   },
 ]);
@@ -77,11 +77,11 @@ export const SQUAD_ADDRESS_PHRASES = Object.freeze([
 
 export const CLASH_VOICE_DEFAULTS = Object.freeze({
   defaultVolume: 0.9,
-  micThreshold: 0.016,
-  silenceHoldMs: 520,
-  minSpeechMs: 240,
+  micThreshold: 0.015,
+  silenceHoldMs: 320,
+  minSpeechMs: 180,
   maxSpeechMs: 9000,
-  preRollMs: 240,
+  preRollMs: 180,
   followUpWindowMs: 45_000,
   maxHistoryTurnsPerTeammate: 8,
   maxSquadResponders: 2,

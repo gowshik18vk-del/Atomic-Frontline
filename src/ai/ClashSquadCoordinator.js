@@ -65,10 +65,12 @@ export class ClashSquadCoordinator {
         this.speakingTeammateId = turn.teammateId;
         this.thinkingTeammateIds.delete(turn.teammateId);
         this.lastCaption = `${turn.teammateName}: ${turn.text}`;
+        this.game?.audio?.setVoiceDuck?.(true);
         this.ui?.renderState?.(this.getSnapshot());
       },
       onSpeakEnd: () => {
         this.speakingTeammateId = null;
+        this.game?.audio?.setVoiceDuck?.(false);
         this.ui?.renderState?.(this.getSnapshot());
       },
     });
@@ -308,6 +310,7 @@ export class ClashSquadCoordinator {
         hp: bot ? Math.round(bot.health || 0) : 0,
         weapon: bot?.weapon?.stats?.name || bot?.weapon?.id || 'Rifle',
         goal: bot?.goal || 'ready',
+        order: bot?.squadOrder?.action || '',
         distanceMeters: dist,
       };
     });
@@ -467,9 +470,20 @@ export class ClashSquadCoordinator {
             currentRouting = msg.routing || null;
             this.lastTranscript = currentTranscript;
             this.thinkingTeammateIds = new Set(currentRouting?.targetIds || []);
+            if (Array.isArray(msg.commands) && msg.commands.length) {
+              this.applyNpcCommands(msg.commands);
+            }
             this.connectionState = 'online';
             this.statusMessage = `YOU: "${currentTranscript.slice(0, 48)}"`;
             this.ui?.renderState?.(this.getSnapshot());
+          } else if (msg.type === 'turn_start') {
+            this.voiceClient.beginStreamTurn(msg);
+          } else if (msg.type === 'audio_chunk') {
+            this.voiceClient.pushStreamChunk(msg.turnId, msg.audioBase64, msg.mimeType, msg.sampleRate);
+          } else if (msg.type === 'turn_end') {
+            turns.push(msg);
+            this._recordTeammateTurn(msg.teammateId, currentTranscript, msg.text);
+            this.voiceClient.finishStreamTurn(msg.turnId, msg.text);
           } else if (msg.type === 'turn') {
             turns.push(msg);
             this._recordTeammateTurn(msg.teammateId, currentTranscript, msg.text);
@@ -512,6 +526,25 @@ export class ClashSquadCoordinator {
     }
   }
 
+  /** Apply bounded squad movement orders returned by the Clash Squad AI router. */
+  applyNpcCommands(commands) {
+    if (!this.active || !this.game?.mode?.clashSquad || !Array.isArray(commands)) return;
+    const g = this.game;
+    const allyMap = new Map();
+    for (const actor of g.actors || []) {
+      if (actor?.team === 0 && actor.teammateId) allyMap.set(actor.teammateId, actor);
+    }
+
+    for (let i = 0; i < commands.length; i++) {
+      const cmd = commands[i];
+      const bot = allyMap.get(String(cmd?.targetId || '').toLowerCase());
+      if (!bot || !bot.alive || typeof bot.setSquadOrder !== 'function') continue;
+      const slotIndex = Math.max(0, this.teammates.findIndex((t) => t.id === bot.teammateId));
+      bot.setSquadOrder(cmd.action, g.player, slotIndex);
+    }
+    this.ui?.renderState?.(this.getSnapshot());
+  }
+
   _recordTeammateTurn(teammateId, userText, modelText) {
     if (!teammateId || !this.contextsByTeammate[teammateId]) return;
     const hist = this.contextsByTeammate[teammateId];
@@ -547,6 +580,7 @@ export class ClashSquadCoordinator {
           voiceName: tm.voiceName,
           alive: bot ? !!bot.alive : true,
           hp: bot ? Math.round(bot.health || 0) : 200,
+          order: bot?.alive ? (bot?.squadOrder?.action || '') : '',
           speaking: this.speakingTeammateId === tm.id,
           thinking: this.thinkingTeammateIds.has(tm.id),
         };

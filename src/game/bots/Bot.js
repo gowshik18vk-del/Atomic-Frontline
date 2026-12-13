@@ -68,6 +68,7 @@ export class Bot {
     this.memory = new Map(); // actor -> record
     this.target = null;
     this.goal = 'patrol';
+    this.squadOrder = null;
     this.goalTimer = 0;
     this.thinkTimer = Math.random() * 0.5;
     this.perceiveTimer = Math.random() * 0.1;
@@ -123,6 +124,7 @@ export class Bot {
     this.memory.clear();
     this.target = null;
     this.goal = 'patrol';
+    this.squadOrder = null;
     this.moveTarget = null;
     this.coverPos = null;
     this.suppression = 0;
@@ -341,6 +343,72 @@ export class Bot {
     this.target = best;
   }
 
+  /** Apply a bounded Clash Squad voice tactical order ('follow' | 'hold' | 'push' | 'cover' | 'free'). */
+  setSquadOrder(action, leaderActor = null, slotIndex = 0) {
+    const clean = String(action || '').toLowerCase();
+    if (!clean || clean === 'free') {
+      this.squadOrder = null;
+      if (this.goal === 'follow_order' || this.goal === 'hold_order') {
+        this.setGoal('patrol');
+      }
+      return;
+    }
+    const g = this.game;
+    if (clean === 'follow') {
+      this.squadOrder = {
+        action: 'follow',
+        leader: leaderActor || g.player,
+        slotIndex: Number(slotIndex) || 0,
+        expiresAt: this.time + 40,
+      };
+      this.setGoal('follow_order');
+      this.repathTimer = 0;
+      this.thinkTimer = Math.min(this.thinkTimer, 0.05);
+      return;
+    }
+    if (clean === 'hold') {
+      const anchor = (leaderActor?.position || this.position).clone();
+      this.squadOrder = {
+        action: 'hold',
+        pos: anchor,
+        expiresAt: this.time + 40,
+      };
+      this.setGoal('hold_order');
+      this.repathTimer = 0;
+      this.thinkTimer = Math.min(this.thinkTimer, 0.05);
+      return;
+    }
+    if (clean === 'cover') {
+      this.squadOrder = { action: 'cover', expiresAt: this.time + 15 };
+      this.setGoal('cover');
+      this.repathTimer = 0;
+      return;
+    }
+    if (clean === 'push') {
+      this.squadOrder = { action: 'push', expiresAt: this.time + 25 };
+      const enemies = (g.actors || []).filter((a) => a && a.alive && a.team !== this.team);
+      if (enemies.length) {
+        enemies.sort((a, b) => a.position.distanceTo(this.position) - b.position.distanceTo(this.position));
+        this.moveTarget = enemies[0].position.clone();
+      }
+      this.setGoal('patrol');
+      this.repathTimer = 0;
+    }
+  }
+
+  _computeSquadRallyPoint(order) {
+    const leaderPos = order?.leader?.position;
+    if (!leaderPos) return null;
+    const ang = (order.slotIndex || 0) * (Math.PI * 0.48) + 0.55;
+    const radius = 2.4;
+    const raw = new THREE.Vector3(
+      leaderPos.x + Math.cos(ang) * radius,
+      leaderPos.y,
+      leaderPos.z + Math.sin(ang) * radius
+    );
+    return this.game.nav?.closest(raw) ?? raw;
+  }
+
   think() {
     this.selectTarget();
     const w = this.weapon;
@@ -348,9 +416,25 @@ export class Bot {
       this.goal = 'scavenge';
       return;
     }
+    if (this.squadOrder && this.time > this.squadOrder.expiresAt) {
+      this.squadOrder = null;
+    }
     const rec = this.target ? this.memory.get(this.target) : null;
-    const visible = rec?.visible && rec.spotted;
+    const visible = !!(rec?.visible && rec.spotted);
     const hp = this.health / this.maxHealth;
+    if (this.squadOrder) {
+      if (this.squadOrder.action === 'follow' && this.squadOrder.leader?.alive) {
+        if (this.goal !== 'follow_order') this.setGoal('follow_order');
+        return;
+      }
+      if (this.squadOrder.action === 'hold' && this.squadOrder.pos) {
+        if (this.goal !== 'hold_order') this.setGoal('hold_order');
+        return;
+      }
+      if (this.squadOrder.action === 'cover' && this.goal === 'cover') {
+        return;
+      }
+    }
     const scores = {
       patrol: 0.2,
       engage: visible ? 0.92 : 0,
@@ -426,6 +510,38 @@ export class Bot {
       return;
     }
     if (this.game.mode.clashSquad && this.game.match.clashPhase !== 'live') {
+      const buyOrder = this.team === 0 && this.game.match.clashPhase === 'buy' && this.squadOrder;
+      if (buyOrder && (buyOrder.action === 'follow' || buyOrder.action === 'hold') && this.agent) {
+        let dest = null;
+        if (buyOrder.action === 'follow' && buyOrder.leader?.alive) {
+          const distToLeader = this.position.distanceTo(buyOrder.leader.position);
+          if (distToLeader > 2.9) dest = this._computeSquadRallyPoint(buyOrder);
+        } else if (buyOrder.action === 'hold' && buyOrder.pos) {
+          if (this.position.distanceTo(buyOrder.pos) > 1.8) dest = buyOrder.pos;
+        }
+        if (dest) {
+          this.agent.updateParameters({ maxSpeed: 4.1 });
+          const closest = _g.nav?.closest(dest) ?? dest;
+          this.agent.requestMoveTarget(closest);
+          const p = this.agent.position();
+          this.position.set(p.x, p.y, p.z);
+          const av = this.agent.velocity();
+          const k = 1 - Math.exp(-12 * dt);
+          this.velocity.set(
+            this.velocity.x + (av.x - this.velocity.x) * k,
+            0,
+            this.velocity.z + (av.z - this.velocity.z) * k
+          );
+          if (Math.hypot(av.x, av.z) > 0.35) {
+            const ty = Math.atan2(-av.x, -av.z);
+            const dy = ((ty - this.aimYaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+            this.aimYaw += clamp(dy * Math.min(1, dt * 10), -Math.PI, Math.PI);
+            this.yaw = this.aimYaw;
+          }
+          this.model?.update(dt, this);
+          return;
+        }
+      }
       this.velocity.set(0, 0, 0);
       this.model?.update(dt, this);
       return;
@@ -482,7 +598,49 @@ export class Bot {
         }
         break;
       }
+      case 'follow_order': {
+        const order = this.squadOrder;
+        if (!order || order.action !== 'follow' || !order.leader?.alive) {
+          this.setGoal('patrol');
+          break;
+        }
+        const rally = this._computeSquadRallyPoint(order);
+        const distToLeader = this.position.distanceTo(order.leader.position);
+        const distToRally = rally ? this.position.distanceTo(rally) : distToLeader;
+        if (distToLeader > 3.4 && distToRally > 1.3 && rally) {
+          this.moveTarget = rally;
+          this.repathTimer = Math.min(this.repathTimer, 0.35);
+          if (!visible && rally) lookAt = rally.clone().setY(rally.y + 1.5);
+        } else {
+          this.moveTarget = null;
+          desiredVel = new THREE.Vector3();
+        }
+        break;
+      }
+      case 'hold_order': {
+        const order = this.squadOrder;
+        if (!order || order.action !== 'hold' || !order.pos) {
+          this.setGoal('patrol');
+          break;
+        }
+        if (this.position.distanceTo(order.pos) > 1.8) {
+          this.moveTarget = order.pos;
+        } else {
+          this.moveTarget = null;
+          desiredVel = new THREE.Vector3();
+          crouchT = 0.6;
+        }
+        break;
+      }
       case 'patrol': {
+        if (this.squadOrder?.action === 'push') {
+          const enemies = (g.actors || []).filter((a) => a && a.alive && a.team !== this.team);
+          if (enemies.length && (!this.moveTarget || this.position.distanceTo(this.moveTarget) < 2.2 || this.goalTimer > 2.5)) {
+            enemies.sort((a, b) => a.position.distanceTo(this.position) - b.position.distanceTo(this.position));
+            this.moveTarget = enemies[0].position.clone();
+            this.goalTimer = 0;
+          }
+        }
         if (!this.moveTarget || this.position.distanceTo(this.moveTarget) < 2 || this.goalTimer > 22) {
           this.moveTarget = g.mode.battleRoyale ? this._pickZonePatrolPoint(g) : (g.nav?.randomPatrolPoint(this) ?? null);
           this.goalTimer = 0;
@@ -644,7 +802,7 @@ export class Bot {
     // ---- Move ----
     this.crouch = damp(this.crouch, crouchT, 8, dt);
     if (this.agent) {
-      let maxSpeed = this.goal === 'engage' ? 3.2 : this.goal === 'cover' ? 3.8 : runSpeed;
+      let maxSpeed = this.goal === 'follow_order' ? 4.2 : this.goal === 'engage' ? 3.2 : this.goal === 'cover' ? 3.8 : runSpeed;
       if (this.crouch > 0.5) maxSpeed = Math.min(maxSpeed, 1.5); // crouch-walk pace
       if (Math.abs(this.agent.maxSpeed - maxSpeed) > 0.1) this.agent.updateParameters({ maxSpeed });
       if (desiredVel) {

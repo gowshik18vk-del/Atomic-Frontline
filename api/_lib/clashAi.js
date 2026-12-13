@@ -1,23 +1,38 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import WebSocket from 'ws';
 import {
   CLASH_VOICE_DEFAULTS,
   normalizeClashTeammates,
 } from '../../src/config/clashAiSquad.js';
-import { reconcileRouting } from '../../src/ai/clashRouting.js';
+import {
+  extractNpcCommands,
+  matchAddressedTeammates,
+  reconcileRouting,
+} from '../../src/ai/clashRouting.js';
 import { inspectHmacToken, verifyFirebaseBearer } from './auth.js';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const GEMINI_LIVE_WS_URL =
+  'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
 const DEFAULT_CONVERSE_MODEL = process.env.GEMINI_CONVERSE_MODEL || 'gemini-3.5-flash-lite';
-const DEFAULT_TTS_MODEL = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts';
+const DEFAULT_LIVE_VOICE_MODEL = process.env.GEMINI_LIVE_VOICE_MODEL || 'gemini-3.1-flash-live-preview';
+const DEFAULT_TTS_MODEL = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
+
 const MAX_REQUEST_BYTES = 2_500_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 24;
-const DEDUP_WINDOW_MS = 2_500;
+const RATE_LIMIT_MAX_REQUESTS = 30;
+const DEDUP_WINDOW_MS = 1_800;
 
 const rateBuckets = new Map();
 const recentHashes = new Map();
 const keyCooldownUntil = new Map();
 let activeKeyIndex = 0;
+let liveVoiceTransportOverride = null;
+
+export function setLiveVoiceTransportForTests(fn) {
+  liveVoiceTransportOverride = typeof fn === 'function' ? fn : null;
+}
 
 export function getGeminiApiKeys() {
   const rawList = [];
@@ -67,9 +82,13 @@ function getOrderedApiKeys() {
   return [...healthy, ...cooling];
 }
 
+function isSyntheticTestKey(key) {
+  return /^(test-|fake-|mock-)/i.test(String(key || '').trim());
+}
+
 function shouldFailoverError(err) {
   const s = Number(err?.status);
-  if (!Number.isFinite(s) || s === 0) return true; // network error / timeout
+  if (!Number.isFinite(s) || s === 0) return true;
   return s === 429 || s === 401 || s === 403 || s >= 500;
 }
 
@@ -207,6 +226,7 @@ function sanitizeGameContext(raw) {
         hp: clampNum(t?.hp, 0, 500, 0),
         weapon: cleanStr(t?.weapon, 32),
         goal: cleanStr(t?.goal, 24),
+        order: cleanStr(t?.order, 16),
         distanceMeters: Number.isFinite(Number(t?.distanceMeters)) ? Math.round(Number(t.distanceMeters)) : null,
       }))
     : [];
@@ -255,7 +275,7 @@ function sanitizeContextsByTeammate(raw, teammates) {
   return out;
 }
 
-async function callGeminiSingle(model, body, apiKey, timeoutMs = 15_000) {
+async function callGeminiSingle(model, body, apiKey, timeoutMs = 12_000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -284,7 +304,7 @@ async function callGeminiSingle(model, body, apiKey, timeoutMs = 15_000) {
   }
 }
 
-async function callGemini(model, body, timeoutMs = 15_000) {
+async function callGemini(model, body, timeoutMs = 12_000) {
   const allKeys = getGeminiApiKeys();
   const candidates = getOrderedApiKeys();
   if (!candidates.length) {
@@ -314,33 +334,49 @@ async function callGemini(model, body, timeoutMs = 15_000) {
   throw lastErr || new Error('All Gemini API keys failed.');
 }
 
+function formatGameContextForPrompt(gameContext) {
+  const p = gameContext.player;
+  const squadLines = gameContext.teammates
+    .map((t) => `${t.name}: ${t.alive ? `alive (${Math.round(t.hp)} HP, ${t.weapon || 'rifle'}, ${t.order || t.goal || 'active'})` : 'eliminated'}`)
+    .join('; ');
+  const recent = gameContext.recentEvents.length
+    ? `Events: ${gameContext.recentEvents.slice(-4).join(' | ')}`
+    : '';
+
+  return [
+    `Mode: ${gameContext.mode} | Map: ${gameContext.map} | R${gameContext.round} (${gameContext.phase}, ${Math.round(gameContext.timerSeconds)}s)`,
+    `Score: Friendly ${gameContext.score.friendly} - ${gameContext.score.enemy} Enemy | Enemies alive: ${gameContext.enemiesAlive}`,
+    `Player (${p.callsign}): ${p.alive ? `alive, ${Math.round(p.hp)} HP, ${p.weapon}` : 'down'}${gameContext.phase === 'buy' ? `, ${p.credits}cr` : ''}`,
+    `Squad: ${squadLines || '4 active'}`,
+    recent,
+  ].filter(Boolean).join('\n');
+}
+
 async function analyzePlayerInput({
   audioBase64,
   audioMimeType,
   textInput,
   teammates,
   lastSpeakerId,
+  gameContext,
 }) {
   const rosterSummary = teammates
-    .map((t) => `- id: "${t.id}", name: "${t.name}", likely speech variants: [${t.aliases.slice(0, 6).join(', ')}]`)
+    .map((t) => `- ${t.id} ("${t.name}"): aliases [${t.aliases.slice(0, 7).join(', ')}]`)
     .join('\n');
 
   const promptText = [
-    'You are the voice routing & transcription parser for a 4-teammate tactical game squad in Clash Squad.',
+    'Voice router & squad parser for Atomic Frontline (Clash Squad, 4 AI teammates).',
     'Teammates:',
     rosterSummary,
-    lastSpeakerId ? `Most recent speaker id: "${lastSpeakerId}"` : 'Most recent speaker id: none',
+    lastSpeakerId ? `Last speaker: "${lastSpeakerId}"` : 'Last speaker: none',
+    'Context snapshot:',
+    formatGameContextForPrompt(gameContext),
     '',
-    'Task:',
-    '1. Listen to the player audio (or read text) and produce an accurate, verbatim transcript in English.',
-    '   Pay close attention to teammate names and speech recognition variants (Arin, Kiro, Niko, Rian).',
-    '2. Decide who is being addressed:',
-    '   - "single": one specific teammate is named or clearly addressed.',
-    '   - "squad": the whole squad / everyone / team / guys / anyone is addressed.',
-    '   - "followup": no name is mentioned, but this clearly continues talking to the most recent speaker.',
-    '   - "ambiguous": no name is mentioned and it is unclear who is being addressed.',
-    '   - "noise": silence, breathing, background noise, or unintelligible non-speech.',
-    '3. Populate targetIds with the addressed teammate id(s) from the list above.',
+    'Rules:',
+    '1. Transcribe English speech accurately. Catch common phonetic STT matches: Arin (Aaron/Erin), Kiro (Hero/Kero/Hiro), Niko (Nico/Neko), Rian (Rin/Ryan/Ren/Ian).',
+    '2. Routing mode: "single" (1 named), "squad" (everyone/team/guys/squad), "followup" (continues with last speaker), "ambiguous" (unclear), or "noise" (silence/noise only).',
+    '3. npcAction: tactical movement order if requested ("follow" for come/follow/on me/cover me, "hold" for hold/stay/stop, "push" for rush/push/attack, "cover" for fall back/take cover, "free" for roam/cancel, or "none").',
+    '4. quickReply: if mode is "single" or "ambiguous", write a crisp, natural <=16-word spoken teammate reply in plain words (confirm any tactical order naturally; no markdown or class labels). Otherwise empty string.',
   ].join('\n');
 
   const parts = [{ text: promptText }];
@@ -352,7 +388,7 @@ async function analyzePlayerInput({
       },
     });
   } else {
-    parts.push({ text: `Player spoken text: "${String(textInput || '').trim()}"` });
+    parts.push({ text: `Player said: "${String(textInput || '').trim()}"` });
   }
 
   const res = await callGemini(
@@ -360,8 +396,8 @@ async function analyzePlayerInput({
     {
       contents: [{ role: 'user', parts }],
       generationConfig: {
-        temperature: 0.1,
-        maxOutputTokens: 180,
+        temperature: 0.15,
+        maxOutputTokens: 160,
         responseMimeType: 'application/json',
         responseSchema: {
           type: 'OBJECT',
@@ -370,39 +406,30 @@ async function analyzePlayerInput({
             transcript: { type: 'STRING' },
             mode: { type: 'STRING', enum: ['single', 'squad', 'followup', 'ambiguous', 'noise'] },
             targetIds: { type: 'ARRAY', items: { type: 'STRING' } },
+            npcAction: { type: 'STRING', enum: ['none', 'follow', 'hold', 'push', 'cover', 'free'] },
+            quickReply: { type: 'STRING' },
           },
-          required: ['hasSpeech', 'transcript', 'mode', 'targetIds'],
+          required: ['hasSpeech', 'transcript', 'mode', 'targetIds', 'npcAction', 'quickReply'],
         },
         ...(/2\.5/.test(DEFAULT_CONVERSE_MODEL) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     },
-    14_000
+    11_000
   );
 
   const rawText = res?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
   try {
     return JSON.parse(rawText);
   } catch {
-    return { hasSpeech: Boolean(textInput), transcript: String(textInput || ''), mode: 'ambiguous', targetIds: [] };
+    return {
+      hasSpeech: Boolean(textInput),
+      transcript: String(textInput || ''),
+      mode: 'ambiguous',
+      targetIds: [],
+      npcAction: 'none',
+      quickReply: '',
+    };
   }
-}
-
-function formatGameContextForPrompt(gameContext) {
-  const p = gameContext.player;
-  const squadLines = gameContext.teammates
-    .map((t) => `${t.name}: ${t.alive ? `alive (${Math.round(t.hp)} HP, ${t.weapon || 'rifle'}, ${t.goal || 'active'})` : 'eliminated this round'}`)
-    .join('; ');
-  const recent = gameContext.recentEvents.length
-    ? `Recent match events: ${gameContext.recentEvents.join(' | ')}`
-    : 'Recent match events: none';
-
-  return [
-    `Mode: ${gameContext.mode} | Map: ${gameContext.map} | Round: ${gameContext.round} | Phase: ${gameContext.phase} (${Math.round(gameContext.timerSeconds)}s left)`,
-    `Score: Friendly ${gameContext.score.friendly} - ${gameContext.score.enemy} Enemy | Enemies alive: ${gameContext.enemiesAlive}`,
-    `Player (${p.callsign}): ${p.alive ? `alive, ${Math.round(p.hp)} HP, ${Math.round(p.armor)} armor, holding ${p.weapon}` : 'eliminated this round'}${gameContext.phase === 'buy' ? `, ${p.credits} credits` : ''}`,
-    `Squad status: ${squadLines || '4 AI teammates active'}`,
-    recent,
-  ].join('\n');
 }
 
 async function generateTeammateReply({
@@ -412,36 +439,41 @@ async function generateTeammateReply({
   coResponders,
   history,
   gameContext,
+  npcAction = null,
 }) {
   const myStatus = gameContext.teammates.find((t) => t.id === teammate.id);
   const statusNote = myStatus && !myStatus.alive
-    ? 'Note: You were eliminated in the current round and are observing on squad comms until the next round.'
-    : 'Note: You are alive in the current round.';
+    ? 'You are eliminated this round (observing on radio).'
+    : 'You are alive in the round.';
 
   let routingDirective = '';
   if (routingMode === 'clarify') {
-    routingDirective = 'The player spoke without naming anyone and it is unclear who they meant. Ask a brief, natural 1-sentence clarification asking if they meant you, another teammate (Arin, Kiro, Niko, Rian), or the whole squad.';
+    routingDirective = 'No name was clear; ask a quick 1-sentence question if they meant you, another teammate (Arin, Kiro, Niko, Rian), or the whole squad.';
   } else if (routingMode === 'squad') {
     const others = coResponders.filter((n) => n !== teammate.name);
     routingDirective = others.length
-      ? `The player addressed the entire squad. ${others.join(' and ')} are also responding separately. Give your own short, natural 1-sentence reply without repeating others.`
-      : 'The player addressed the squad. Give a short, natural 1-sentence reply.';
+      ? `Player addressed the squad; ${others.join(' and ')} also answer separately. Give your own distinct 1-sentence reply.`
+      : 'Player addressed the squad. Give a short 1-sentence reply.';
   } else {
-    routingDirective = 'The player is speaking directly to you. Respond naturally in 1 to 2 concise spoken sentences.';
+    routingDirective = 'Player is talking directly to you. Reply naturally in 1 crisp spoken sentence (max 18 words).';
   }
 
+  const orderDirective = npcAction
+    ? `You are executing this squad order right now: "${npcAction}" (confirm you are doing it naturally).`
+    : '';
+
   const systemText = [
-    `You are ${teammate.name} (teammate ID: ${teammate.id}), one of four AI teammates alongside the player in Clash Squad mode of Atomic Frontline.`,
-    'Speak like a real human squadmate over voice chat: natural, direct, conversational, and concise (max ~28 words so speech playback stays snappy).',
-    'Do not claim any special role or class (never call yourself a medic, scout, veteran, leader, or commander).',
-    'Do not use markdown, bullet points, asterisks, stage directions, or sound effects.',
-    'Do not invent match events, scores, or enemy positions beyond the provided game state. You cannot alter game state directly.',
+    `You are ${teammate.name} (id: ${teammate.id}), one of four AI teammates in Clash Squad mode of Atomic Frontline.`,
+    'Speak like a real human squadmate on radio: natural, direct, crisp (max 18 words).',
+    'Never claim roles/classes like medic, scout, veteran, leader, or commander.',
+    'Plain spoken words only — no markdown, bullets, asterisks, or stage notes.',
     statusNote,
     routingDirective,
+    orderDirective,
     '',
     'Current Clash Squad state:',
     formatGameContextForPrompt(gameContext),
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 
   const contents = [
     ...(history || []).map((turn) => ({
@@ -460,12 +492,12 @@ async function generateTeammateReply({
       systemInstruction: { parts: [{ text: systemText }] },
       contents,
       generationConfig: {
-        temperature: 0.72,
-        maxOutputTokens: 120,
+        temperature: 0.65,
+        maxOutputTokens: 70,
         ...(/2\.5/.test(DEFAULT_CONVERSE_MODEL) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     },
-    12_000
+    10_000
   );
 
   const text = (res?.candidates?.[0]?.content?.parts || [])
@@ -483,51 +515,322 @@ function parseSampleRateFromMime(mimeType) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 24000;
 }
 
-async function synthesizeTeammateVoice({ text, voiceName }) {
-  try {
-    const res = await callGemini(
-      DEFAULT_TTS_MODEL,
-      {
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: String(text || '').trim() }],
+async function runLiveVoiceWithKey({ text, voiceName, apiKey, model, onAudioChunk, timeoutMs = 10_000 }) {
+  if (liveVoiceTransportOverride) {
+    return liveVoiceTransportOverride({ text, voiceName, apiKey, model, onAudioChunk });
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let receivedBytes = 0;
+    let pendingBuf = Buffer.alloc(0);
+    let sentTurn = false;
+
+    const ws = new WebSocket(GEMINI_LIVE_WS_URL, {
+      headers: { 'x-goog-api-key': apiKey },
+    });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      try {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+      } catch {}
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      // Flush remaining buffered bytes aligned to 2-byte PCM16 frame
+      const aligned = pendingBuf.length - (pendingBuf.length % 2);
+      if (aligned > 0) {
+        onAudioChunk(pendingBuf.subarray(0, aligned).toString('base64'), 'audio/pcm;rate=24000', 24000);
+        pendingBuf = Buffer.alloc(0);
+      }
+      cleanup();
+      if (receivedBytes === 0) {
+        reject(Object.assign(new Error('Gemini Live returned empty audio.'), { status: 502 }));
+        return;
+      }
+      resolve({ streamed: true, receivedBytes });
+    };
+
+    const timer = setTimeout(() => {
+      if (receivedBytes > 0) finish();
+      else fail(Object.assign(new Error('Gemini Live voice timeout.'), { status: 504 }));
+    }, timeoutMs);
+
+    ws.on('open', () => {
+      ws.send(JSON.stringify({
+        setup: {
+          model: `models/${model}`,
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: voiceName || 'Puck' },
+              },
+            },
+            temperature: 0.2,
           },
-        ],
-        generationConfig: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: voiceName || 'Puck',
+          systemInstruction: {
+            parts: [{
+              text: 'Speak the exact user line aloud cleanly with natural tactical radio delivery. Do not add or change words.',
+            }],
+          },
+        },
+      }));
+    });
+
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+
+      if (msg.error) {
+        const status = Number(msg.error.code) || 502;
+        fail(Object.assign(new Error(msg.error.message || 'Gemini Live error'), { status }));
+        return;
+      }
+
+      if (msg.setupComplete && !sentTurn) {
+        sentTurn = true;
+        ws.send(JSON.stringify({
+          clientContent: {
+            turns: [{ role: 'user', parts: [{ text: String(text || '').trim() }] }],
+            turnComplete: true,
+          },
+        }));
+      }
+
+      const sc = msg.serverContent;
+      if (sc?.modelTurn?.parts) {
+        for (const part of sc.modelTurn.parts) {
+          if (part?.inlineData?.data) {
+            const b = Buffer.from(part.inlineData.data, 'base64');
+            if (b.length) {
+              receivedBytes += b.length;
+              pendingBuf = pendingBuf.length ? Buffer.concat([pendingBuf, b]) : b;
+              // Emit clean ~200ms (9600 byte) even-aligned PCM16 chunks once buffered
+              if (pendingBuf.length >= 9600) {
+                const aligned = pendingBuf.length - (pendingBuf.length % 2);
+                if (aligned > 0) {
+                  onAudioChunk(
+                    pendingBuf.subarray(0, aligned).toString('base64'),
+                    part.inlineData.mimeType || 'audio/pcm;rate=24000',
+                    parseSampleRateFromMime(part.inlineData.mimeType)
+                  );
+                  pendingBuf = pendingBuf.subarray(aligned);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (sc?.turnComplete) {
+        finish();
+      }
+    });
+
+    ws.on('close', (code, reasonBuf) => {
+      if (settled) return;
+      if (receivedBytes > 0) {
+        finish();
+      } else {
+        const reason = reasonBuf ? reasonBuf.toString('utf8') : '';
+        const isQuota = /quota|rate|exceeded|resource_exhausted/i.test(reason) || code === 1008;
+        fail(Object.assign(new Error(reason || `Live WebSocket closed (${code})`), { status: isQuota ? 429 : 502 }));
+      }
+    });
+
+    ws.on('error', (err) => {
+      fail(Object.assign(new Error(err?.message || 'Live WebSocket error'), { status: 502 }));
+    });
+  });
+}
+
+async function synthesizeRestVoice({ text, voiceName }) {
+  const candidates = [...new Set([
+    DEFAULT_TTS_MODEL,
+    'gemini-3.8-flash-tts',
+    'gemini-3.1-flash-tts-preview',
+    'gemini-3.8-flash-lite-tts',
+  ])].filter(Boolean);
+
+  let lastErr = null;
+  for (const model of candidates) {
+    try {
+      const res = await callGemini(
+        model,
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: String(text || '').trim() }],
+            },
+          ],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: voiceName || 'Puck',
+                },
               },
             },
           },
         },
-      },
-      16_000
-    );
+        14_000
+      );
 
-    const parts = res?.candidates?.[0]?.content?.parts || [];
-    const audioPart = parts.find((p) => p?.inlineData?.data);
-    if (!audioPart) {
-      return { audioBase64: null, mimeType: null, sampleRate: 24000, ttsError: 'No audio returned by TTS model.' };
+      const parts = res?.candidates?.[0]?.content?.parts || [];
+      const audioPart = parts.find((p) => p?.inlineData?.data);
+      if (audioPart) {
+        const mimeType = audioPart.inlineData.mimeType || 'audio/L16;codec=pcm;rate=24000';
+        return {
+          audioBase64: audioPart.inlineData.data,
+          mimeType,
+          sampleRate: parseSampleRateFromMime(mimeType),
+          ttsError: null,
+        };
+      }
+    } catch (err) {
+      lastErr = err;
     }
-    const mimeType = audioPart.inlineData.mimeType || 'audio/L16;codec=pcm;rate=24000';
-    return {
-      audioBase64: audioPart.inlineData.data,
-      mimeType,
-      sampleRate: parseSampleRateFromMime(mimeType),
-      ttsError: null,
-    };
-  } catch (err) {
-    return {
+  }
+
+  return {
+    audioBase64: null,
+    mimeType: null,
+    sampleRate: 24000,
+    ttsError: lastErr?.message || 'Voice synthesis failed.',
+  };
+}
+
+async function deliverTeammateSpeech({
+  teammate,
+  text,
+  res,
+  skipTts,
+}) {
+  if (skipTts) {
+    const turn = {
+      type: 'turn',
+      teammateId: teammate.id,
+      teammateName: teammate.name,
+      voiceName: teammate.voiceName,
+      text,
       audioBase64: null,
       mimeType: null,
       sampleRate: 24000,
-      ttsError: err?.message || 'Voice synthesis failed.',
+      ttsError: null,
     };
+    writeNdjsonLine(res, turn);
+    return turn;
   }
+
+  const allKeys = getGeminiApiKeys();
+  const keys = getOrderedApiKeys();
+  const liveDisabled = process.env.CLASH_AI_DISABLE_LIVE === 'true' || process.env.CLASH_AI_LIVE_VOICE === 'false';
+  const canTryLive =
+    !liveDisabled &&
+    (liveVoiceTransportOverride !== null || keys.some((k) => !isSyntheticTestKey(k)));
+
+  if (canTryLive) {
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (!liveVoiceTransportOverride && isSyntheticTestKey(key)) continue;
+
+      const turnId = randomUUID();
+      let startedTurn = false;
+      try {
+        await runLiveVoiceWithKey({
+          text,
+          voiceName: teammate.voiceName,
+          apiKey: key,
+          model: DEFAULT_LIVE_VOICE_MODEL,
+          onAudioChunk: (audioBase64, mimeType, sampleRate) => {
+            if (!startedTurn) {
+              startedTurn = true;
+              writeNdjsonLine(res, {
+                type: 'turn_start',
+                turnId,
+                teammateId: teammate.id,
+                teammateName: teammate.name,
+                voiceName: teammate.voiceName,
+                text,
+              });
+            }
+            writeNdjsonLine(res, {
+              type: 'audio_chunk',
+              turnId,
+              teammateId: teammate.id,
+              audioBase64,
+              mimeType,
+              sampleRate,
+            });
+          },
+        });
+
+        const idx = allKeys.indexOf(key);
+        if (idx >= 0) activeKeyIndex = idx;
+        keyCooldownUntil.delete(key);
+
+        writeNdjsonLine(res, {
+          type: 'turn_end',
+          turnId,
+          teammateId: teammate.id,
+          teammateName: teammate.name,
+          voiceName: teammate.voiceName,
+          text,
+        });
+        return { teammateId: teammate.id, teammateName: teammate.name, voiceName: teammate.voiceName, text, streamed: true };
+      } catch (err) {
+        if (startedTurn) {
+          writeNdjsonLine(res, {
+            type: 'turn_end',
+            turnId,
+            teammateId: teammate.id,
+            teammateName: teammate.name,
+            voiceName: teammate.voiceName,
+            text,
+          });
+          return { teammateId: teammate.id, teammateName: teammate.name, voiceName: teammate.voiceName, text, streamed: true };
+        }
+        if (shouldFailoverError(err)) {
+          keyCooldownUntil.set(key, Date.now() + cooldownMsForError(err));
+        }
+      }
+    }
+  }
+
+  // Fallback to REST TTS model cascade (also handles mocked-fetch tests cleanly)
+  const speech = await synthesizeRestVoice({ text, voiceName: teammate.voiceName });
+  const turn = {
+    type: 'turn',
+    teammateId: teammate.id,
+    teammateName: teammate.name,
+    voiceName: teammate.voiceName,
+    text,
+    audioBase64: speech.audioBase64,
+    mimeType: speech.mimeType,
+    sampleRate: speech.sampleRate,
+    ttsError: speech.ttsError,
+  };
+  writeNdjsonLine(res, turn);
+  return turn;
 }
 
 export async function handleClashAiStatus(req, res) {
@@ -539,6 +842,7 @@ export async function handleClashAiStatus(req, res) {
     configured: keys.length > 0,
     keyCount: keys.length,
     converseModel: DEFAULT_CONVERSE_MODEL,
+    liveVoiceModel: DEFAULT_LIVE_VOICE_MODEL,
     ttsModel: DEFAULT_TTS_MODEL,
     teammates: normalizeClashTeammates().map((t) => ({
       id: t.id,
@@ -609,38 +913,63 @@ export async function handleClashAiConverse(req, res) {
   const lastInteractionAt = Number.isFinite(Number(body.lastInteractionAt)) ? Number(body.lastInteractionAt) : 0;
   const speakerCursor = Number.isFinite(Number(body.speakerCursor)) ? Number(body.speakerCursor) : 0;
   const skipTts = body.skipTts === true;
+  const aliveIds = gameContext.teammates.filter((t) => t.alive).map((t) => t.id);
 
   try {
-    const parsed = await analyzePlayerInput({
-      audioBase64,
-      audioMimeType,
-      textInput,
-      teammates,
-      lastSpeakerId,
-    });
+    let parsed = null;
+    let transcript = textInput;
+    let routing = null;
 
-    const transcript = String(parsed?.transcript || textInput || '').trim();
-    if (!parsed?.hasSpeech || !transcript || parsed.mode === 'noise') {
-      return writeJsonResponse(res, 200, { type: 'noop', reason: 'no_speech', transcript: '' });
+    // Fast path for explicit text queries: skip Step 1 Gemini call completely when name/squad is deterministic.
+    if (!audioBase64 && textInput) {
+      const det = matchAddressedTeammates(textInput, teammates, {
+        lastSpeakerId,
+        lastInteractionAt,
+        nowMs: Date.now(),
+        aliveIds: aliveIds.length ? aliveIds : null,
+        speakerCursor,
+      });
+      if (det.mode === 'single' || det.mode === 'multi' || det.mode === 'squad') {
+        routing = det;
+        parsed = { hasSpeech: true, transcript: textInput, mode: det.mode, targetIds: det.targetIds, npcAction: 'none', quickReply: '' };
+      }
     }
 
-    const aliveIds = gameContext.teammates.filter((t) => t.alive).map((t) => t.id);
-    const routing = reconcileRouting({
-      transcript,
-      llmRouting: parsed,
-      teammates,
-      lastSpeakerId,
-      lastInteractionAt,
-      nowMs: Date.now(),
-      aliveIds: aliveIds.length ? aliveIds : null,
-      speakerCursor,
-    });
+    if (!routing) {
+      parsed = await analyzePlayerInput({
+        audioBase64,
+        audioMimeType,
+        textInput,
+        teammates,
+        lastSpeakerId,
+        gameContext,
+      });
+
+      transcript = String(parsed?.transcript || textInput || '').trim();
+      if (!parsed?.hasSpeech || !transcript || parsed.mode === 'noise') {
+        return writeJsonResponse(res, 200, { type: 'noop', reason: 'no_speech', transcript: '' });
+      }
+
+      routing = reconcileRouting({
+        transcript,
+        llmRouting: parsed,
+        teammates,
+        lastSpeakerId,
+        lastInteractionAt,
+        nowMs: Date.now(),
+        aliveIds: aliveIds.length ? aliveIds : null,
+        speakerCursor,
+      });
+    }
 
     if (routing.mode === 'noop' || !routing.targetIds.length) {
       return writeJsonResponse(res, 200, { type: 'noop', reason: 'no_target', transcript });
     }
 
-    // Stream NDJSON so the client receives routing immediately and plays each teammate sequentially as ready.
+    const commands = extractNpcCommands(transcript, routing, teammates, parsed?.npcAction);
+
+    // Stream NDJSON immediately so the client gets transcript + NPC commands right away (~0.9s)
+    // and begins audio playback as soon as the first chunk streams in.
     res.statusCode = 200;
     res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
     res.setHeader('cache-control', 'no-store');
@@ -650,6 +979,7 @@ export async function handleClashAiConverse(req, res) {
       type: 'routing',
       transcript,
       routing,
+      commands,
     });
 
     const targetTeammates = routing.targetIds
@@ -657,46 +987,48 @@ export async function handleClashAiConverse(req, res) {
       .filter(Boolean);
     const coResponderNames = targetTeammates.map((t) => t.name);
 
-    const turnPromises = targetTeammates.map(async (tm) => {
-      const replyText = await generateTeammateReply({
-        teammate: tm,
-        transcript,
-        routingMode: routing.mode,
-        coResponders: coResponderNames,
-        history: contextsByTeammate[tm.id] || [],
-        gameContext,
-      });
+    // Pre-generate replies in parallel when needed (isolated per teammate context).
+    const replyPromises = targetTeammates.map(async (tm) => {
+      const hist = contextsByTeammate[tm.id] || [];
+      const myCommand = commands.find((c) => c.targetId === tm.id)?.action || null;
+      const canReuseQuickReply =
+        targetTeammates.length === 1 &&
+        hist.length === 0 &&
+        parsed?.quickReply &&
+        Array.isArray(parsed?.targetIds) &&
+        parsed.targetIds.includes(tm.id);
 
-      const speech = skipTts
-        ? { audioBase64: null, mimeType: null, sampleRate: 24000, ttsError: null }
-        : await synthesizeTeammateVoice({
-            text: replyText,
-            voiceName: tm.voiceName,
+      const text = canReuseQuickReply
+        ? String(parsed.quickReply).replace(/\s+/g, ' ').trim()
+        : await generateTeammateReply({
+            teammate: tm,
+            transcript,
+            routingMode: routing.mode,
+            coResponders: coResponderNames,
+            history: hist,
+            gameContext,
+            npcAction: myCommand,
           });
-
-      return {
-        type: 'turn',
-        teammateId: tm.id,
-        teammateName: tm.name,
-        voiceName: tm.voiceName,
-        text: replyText,
-        audioBase64: speech.audioBase64,
-        mimeType: speech.mimeType,
-        sampleRate: speech.sampleRate,
-        ttsError: speech.ttsError,
-      };
+      return { tm, text };
     });
 
-    const resolvedTurns = [];
-    for (const turnPromise of turnPromises) {
-      const turn = await turnPromise;
-      resolvedTurns.push(turn);
-      writeNdjsonLine(res, turn);
+    const resolvedReplies = await Promise.all(replyPromises);
+
+    // Deliver audio sequentially (streaming first teammate immediately, then second if squad-wide)
+    const delivered = [];
+    for (const item of resolvedReplies) {
+      const resTurn = await deliverTeammateSpeech({
+        teammate: item.tm,
+        text: item.text,
+        res,
+        skipTts,
+      });
+      delivered.push(resTurn);
     }
 
     const nextLastSpeaker = routing.mode === 'clarify'
       ? lastSpeakerId
-      : resolvedTurns[resolvedTurns.length - 1]?.teammateId || lastSpeakerId;
+      : delivered[delivered.length - 1]?.teammateId || lastSpeakerId;
 
     writeNdjsonLine(res, {
       type: 'done',

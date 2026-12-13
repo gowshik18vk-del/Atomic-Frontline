@@ -123,14 +123,28 @@ async function run() {
       let lines;
       if (/everyone/i.test(txt)) {
         lines = [
-          { type: 'routing', transcript: txt, routing: { mode: 'squad', targetIds: ['arin', 'niko'] } },
+          { type: 'routing', transcript: txt, routing: { mode: 'squad', targetIds: ['arin', 'niko'] }, commands: [] },
           { type: 'turn', teammateId: 'arin', teammateName: 'Arin', voiceName: 'Zephyr', text: 'Arin here, reading you.', audioBase64: fakePcm, mimeType: 'audio/L16;rate=24000', sampleRate: 24000 },
           { type: 'turn', teammateId: 'niko', teammateName: 'Niko', voiceName: 'Charon', text: 'Niko ready on comms.', audioBase64: fakePcm, mimeType: 'audio/L16;rate=24000', sampleRate: 24000 },
           { type: 'done', lastSpeakerId: 'niko', routingMode: 'squad' },
         ];
+      } else if (/come to me/i.test(txt)) {
+        lines = [
+          { type: 'routing', transcript: txt, routing: { mode: 'single', targetIds: ['kiro'] }, commands: [{ targetId: 'kiro', action: 'follow' }] },
+          { type: 'turn_start', turnId: 't-hero-1', teammateId: 'kiro', teammateName: 'Kiro', voiceName: 'Puck', text: 'Coming to you now.' },
+          { type: 'audio_chunk', turnId: 't-hero-1', teammateId: 'kiro', audioBase64: fakePcm, mimeType: 'audio/pcm;rate=24000', sampleRate: 24000 },
+          { type: 'turn_end', turnId: 't-hero-1', teammateId: 'kiro', teammateName: 'Kiro', voiceName: 'Puck', text: 'Coming to you now.' },
+          { type: 'done', lastSpeakerId: 'kiro', routingMode: 'single' },
+        ];
+      } else if (/rin/i.test(txt)) {
+        lines = [
+          { type: 'routing', transcript: txt, routing: { mode: 'single', targetIds: ['rian'] }, commands: [] },
+          { type: 'turn', teammateId: 'rian', teammateName: 'Rian', voiceName: 'Fenrir', text: 'Rian here, loud and clear.', audioBase64: fakePcm, mimeType: 'audio/L16;rate=24000', sampleRate: 24000 },
+          { type: 'done', lastSpeakerId: 'rian', routingMode: 'single' },
+        ];
       } else {
         lines = [
-          { type: 'routing', transcript: txt, routing: { mode: 'single', targetIds: ['kiro'] } },
+          { type: 'routing', transcript: txt, routing: { mode: 'single', targetIds: ['kiro'] }, commands: [] },
           { type: 'turn', teammateId: 'kiro', teammateName: 'Kiro', voiceName: 'Puck', text: 'Yes, I can hear you. What is the play?', audioBase64: fakePcm, mimeType: 'audio/L16;rate=24000', sampleRate: 24000 },
           { type: 'done', lastSpeakerId: 'kiro', routingMode: 'single' },
         ];
@@ -205,6 +219,43 @@ async function run() {
     assert.equal(singleRes.kiroHistory, 2);
     assert.equal(singleRes.arinHistory, 0);
     assert.equal(singleRes.lastSpeaker, 'kiro');
+
+    // Individual query to Rian ("Rin")
+    const rinRes = await page.evaluate(async () => {
+      const ai = window.__game.clashAi;
+      const res = await ai.sendTextQuery('Rin, can you hear me?');
+      await new Promise((r) => setTimeout(r, 350));
+      return { turns: res?.turns?.map((t) => t.teammateId), lastSpeaker: ai.lastSpeakerId };
+    });
+    assert.deepEqual(rinRes.turns, ['rian']);
+    assert.equal(rinRes.lastSpeaker, 'rian');
+
+    // NPC Movement Command ("Hero, come to me") -> Kiro walks toward the player even in Buy Phase
+    const moveRes = await page.evaluate(async () => {
+      const g = window.__game;
+      const kiro = g.bots.find((b) => b.teammateId === 'kiro');
+      const pPos = g.player.position;
+      // Place Kiro 15m away so we can measure real NavMesh movement toward player
+      kiro.position.set(pPos.x + 15, pPos.y, pPos.z);
+      kiro.agent?.teleport?.(kiro.position);
+      const beforeDist = kiro.position.distanceTo(pPos);
+      const res = await g.clashAi.sendTextQuery('Hero, come to me');
+      await new Promise((r) => setTimeout(r, 950));
+      const afterDist = kiro.position.distanceTo(pPos);
+      const kiroTag = document.querySelector('#clashSquadComms [data-mate-id="kiro"] .cs-mate-tag')?.textContent;
+      return {
+        turns: res?.turns?.map((t) => t.teammateId),
+        order: kiro.squadOrder?.action,
+        goal: kiro.goal,
+        beforeDist,
+        afterDist,
+        kiroTag,
+      };
+    });
+    assert.deepEqual(moveRes.turns, ['kiro']);
+    assert.equal(moveRes.order, 'follow');
+    assert.equal(moveRes.goal, 'follow_order');
+    assert.ok(moveRes.afterDist < moveRes.beforeDist - 1.5, `Expected Kiro to move closer: before=${moveRes.beforeDist}, after=${moveRes.afterDist}`);
 
     // Squad-wide query
     const squadRes = await page.evaluate(async () => {

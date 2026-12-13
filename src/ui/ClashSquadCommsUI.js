@@ -142,7 +142,7 @@ export class ClashSquadCommsUI {
     }
 
     const rosterKey = (snap.teammates || [])
-      .map((t) => `${t.id}:${t.name}:${t.alive ? 1 : 0}:${t.speaking ? 1 : 0}:${t.thinking ? 1 : 0}`)
+      .map((t) => `${t.id}:${t.name}:${t.alive ? 1 : 0}:${t.speaking ? 1 : 0}:${t.thinking ? 1 : 0}:${t.order || ''}`)
       .join('|');
 
     if (rosterKey !== this._lastRosterKey) {
@@ -150,7 +150,8 @@ export class ClashSquadCommsUI {
       this._rosterEl.innerHTML = (snap.teammates || [])
         .map((t) => {
           const stateCls = t.speaking ? 'is-speaking' : t.thinking ? 'is-thinking' : t.alive ? 'is-alive' : 'is-down';
-          const tag = t.speaking ? 'SPEAKING' : t.thinking ? 'COPY' : t.alive ? 'READY' : 'DOWN';
+          const orderLabel = t.order ? String(t.order).toUpperCase() : '';
+          const tag = t.speaking ? 'SPEAKING' : t.thinking ? 'COPY' : !t.alive ? 'DOWN' : (orderLabel || 'READY');
           return `
             <li class="cs-mate ${stateCls}" data-mate-id="${esc(t.id)}">
               <span class="cs-mate-dot"></span>

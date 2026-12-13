@@ -16,11 +16,13 @@ import {
   normalizeClashTeammates,
 } from '../../src/config/clashAiSquad.js';
 import {
+  extractNpcCommands,
   matchAddressedTeammates,
   reconcileRouting,
 } from '../../src/ai/clashRouting.js';
 import {
   arrayBufferToBase64,
+  decodeWavPcm16,
   downsampleToInt16,
   encodeWavFromInt16,
 } from '../../src/ai/ClashSquadVoiceClient.js';
@@ -29,6 +31,7 @@ import {
   handleClashAiConverse,
   handleClashAiStatus,
   resetClashAiKeyState,
+  setLiveVoiceTransportForTests,
 } from '../../api/_lib/clashAi.js';
 
 function mockReq({ method = 'GET', url = '/api/clash-ai/status', headers = {}, body = null } = {}) {
@@ -89,11 +92,23 @@ async function runTests() {
   assert.deepEqual(matchAddressedTeammates('Niko, are you there?', tm).targetIds, ['niko']);
   assert.deepEqual(matchAddressedTeammates('Rian, hold the left flank', tm).targetIds, ['rian']);
 
-  // STT / pronunciation error recovery
+  // STT / pronunciation error recovery (including "Hero" -> Kiro and "Rin" -> Rian)
   assert.deepEqual(matchAddressedTeammates('Hero, can you hear me?', tm).targetIds, ['kiro']);
+  assert.deepEqual(matchAddressedTeammates('Rin, are you there?', tm).targetIds, ['rian']);
   assert.deepEqual(matchAddressedTeammates('Aaron, watch mid', tm).targetIds, ['arin']);
   assert.deepEqual(matchAddressedTeammates('Nico are you ready', tm).targetIds, ['niko']);
   assert.deepEqual(matchAddressedTeammates('Ryan fall back', tm).targetIds, ['rian']);
+
+  // NPC Command Extraction ("Hero, come to me" -> follow Kiro; "Everyone, come to me" -> follow all 4)
+  const heroFollowRoute = matchAddressedTeammates('Hero, come to me', tm);
+  assert.deepEqual(extractNpcCommands('Hero, come to me', heroFollowRoute, tm), [{ targetId: 'kiro', action: 'follow' }]);
+  const rinHoldRoute = matchAddressedTeammates('Rin, hold here', tm);
+  assert.deepEqual(extractNpcCommands('Rin, hold here', rinHoldRoute, tm), [{ targetId: 'rian', action: 'hold' }]);
+  const squadFollowRoute = matchAddressedTeammates('Everyone, come to me', tm);
+  assert.deepEqual(
+    extractNpcCommands('Everyone, come to me', squadFollowRoute, tm),
+    [{ targetId: 'arin', action: 'follow' }, { targetId: 'kiro', action: 'follow' }, { targetId: 'niko', action: 'follow' }, { targetId: 'rian', action: 'follow' }]
+  );
 
   // Squad-wide addressing: multiple participate, never all 4 at once, no duplicates
   const squadRoute = matchAddressedTeammates('Everyone, can you hear me?', tm, {
@@ -143,6 +158,15 @@ async function runTests() {
   const wavView = new DataView(wav);
   assert.equal(String.fromCharCode(wavView.getUint8(0), wavView.getUint8(1), wavView.getUint8(2), wavView.getUint8(3)), 'RIFF');
   assert.ok(arrayBufferToBase64(wav).length > 100);
+
+  // WAV parser must ignore trailing C2PA metadata chunk and decode exact PCM sample count
+  const c2paChunk = Buffer.from('C2PA\x08\x00\x00\x00testmeta');
+  const wavWithC2pa = Buffer.concat([Buffer.from(wav), c2paChunk]);
+  wavWithC2pa.writeUInt32LE(wavWithC2pa.length - 8, 4);
+  const decodedWav = decodeWavPcm16(wavWithC2pa);
+  assert.ok(decodedWav);
+  assert.equal(decodedWav.sampleRate, 16000);
+  assert.equal(decodedWav.samples.length, 1600);
 
   // 4. Backend Status & Unconfigured Safety
   const prevKey = process.env.GEMINI_API_KEY;
@@ -370,7 +394,41 @@ async function runTests() {
     assert.ok(usedKeys.includes('fake-backup-key'), 'Should automatically switch to backup key on 429');
     // Subsequent call in the same request should stay on healthy backup key without hitting rate-limited key 1 again
     assert.equal(usedKeys.filter((k) => k === 'fake-primary-key').length, 1);
+
+    // 7. Live streaming voice + "Hero, come to me" NPC command test
+    const liveVoicesRequested = [];
+    setLiveVoiceTransportForTests(async ({ voiceName, onAudioChunk }) => {
+      liveVoicesRequested.push(voiceName);
+      onAudioChunk(Buffer.alloc(32, 2).toString('base64'), 'audio/pcm;rate=24000', 24000);
+      return { streamed: true, receivedBytes: 32 };
+    });
+    const resHero = mockRes();
+    await handleClashAiConverse(
+      mockReq({
+        method: 'POST',
+        url: '/api/clash-ai/converse',
+        body: {
+          textInput: 'Hero, come to me!',
+          gameContext: {
+            mode: 'Clash Squad',
+            round: 1,
+            phase: 'buy',
+            teammates: DEFAULT_CLASH_TEAMMATES.map((t) => ({ id: t.id, name: t.name, alive: true, hp: 200 })),
+          },
+        },
+      }),
+      resHero
+    );
+    const heroLines = resHero.text().trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(heroLines[0].type, 'routing');
+    assert.deepEqual(heroLines[0].routing.targetIds, ['kiro']);
+    assert.deepEqual(heroLines[0].commands, [{ targetId: 'kiro', action: 'follow' }]);
+    assert.ok(heroLines.some((l) => l.type === 'turn_start' && l.teammateId === 'kiro'));
+    assert.ok(heroLines.some((l) => l.type === 'audio_chunk' && l.teammateId === 'kiro'));
+    assert.ok(heroLines.some((l) => l.type === 'turn_end' && l.teammateId === 'kiro'));
+    assert.deepEqual(liveVoicesRequested, ['Puck']);
   } finally {
+    setLiveVoiceTransportForTests(null);
     globalThis.fetch = origFetch;
     resetClashAiKeyState();
     delete process.env.GEMINI_API_KEY_2;

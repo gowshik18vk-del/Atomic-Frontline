@@ -87,6 +87,14 @@ export class Audio {
 
   setVolume(v) { this.volume = v; if (this.master) this.master.gain.value = v; }
 
+  /** Smoothly duck SFX while Clash Squad AI teammates are talking so radio comms stay clear. */
+  setVoiceDuck(ducked) {
+    if (!this.ctx || !this.sfx) return;
+    const t = this.ctx.currentTime;
+    this.sfx.gain.cancelScheduledValues(t);
+    this.sfx.gain.setTargetAtTime(ducked ? 0.42 : 1.0, t, 0.06);
+  }
+
   /** Resume after autoplay blocking, tab suspension or an OS/audio-device interruption. */
   resume() {
     const ctx = this.ctx;
