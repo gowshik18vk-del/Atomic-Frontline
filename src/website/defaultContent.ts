@@ -86,10 +86,10 @@ export const DEFAULT_SITE_CONTENT: SiteContent = {
     {
       id: 'feat-ai',
       category: 'Game Modes',
-      title: 'Recast/Detour AI Squads & Modes',
+      title: 'Clash Squad AI Voice Teammates & Navmesh Bots',
       description:
-        'Battle Royale (Solo/Duo/Squad), Strike Squad 4v4 economy rounds, and custom TDM/FFA/Gun Game/Duel matches populated with navmesh-routed tactical bots.',
-      specs: ['Battle Royale Solo/Duo/Squad', 'Strike Squad 4v4 buy phase', 'Navmesh sight/sound AI', 'Configurable bot count'],
+        'Battle Royale (Solo/Duo/Squad), Clash Squad with four voice-interactive AI teammates (Arin, Kiro, Niko, Rian), and custom TDM/FFA/Gun Game/Duel matches powered by navmesh AI.',
+      specs: ['4 voice AI teammates in Clash Squad', 'Battle Royale Solo/Duo/Squad', 'Navmesh sight/sound AI', 'Configurable bot count'],
       status: 'LIVE',
     },
     {
@@ -112,10 +112,10 @@ export const DEFAULT_SITE_CONTENT: SiteContent = {
     },
   ],
   socialLinks: [
+    { label: 'Play Live (Clash Squad AI)', url: 'https://atomic-frontline.vercel.app/play.html?mode=strike-squad' },
     { label: 'Play Live (Vercel)', url: 'https://atomic-frontline.vercel.app/play.html' },
     { label: 'Official Web Platform', url: 'https://atomic-frontline.vercel.app' },
-    { label: 'GitHub Web Platform', url: 'https://github.com/gowshik18vk-del/Atomic-Frontline-Web-Platform' },
-    { label: 'Game Releases', url: 'https://github.com/gowshik18vk-del/Atomic-Frontline' },
+    { label: 'GitHub Repository', url: 'https://github.com/gowshik18vk-del/Atomic-Frontline' },
   ],
   copyrightText: '© 2026 ATOMIC FRONTLINE. ALL RIGHTS RESERVED.',
 };

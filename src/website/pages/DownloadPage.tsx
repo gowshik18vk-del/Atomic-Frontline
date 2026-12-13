@@ -10,7 +10,7 @@ interface DownloadPageProps {
   user: User | null;
   downloadProgress: DownloadProgressState;
   onRequestDownload: (build: BuildArtifact) => void;
-  onPlayBrowser: () => void;
+  onPlayBrowser: (target?: string) => void;
   onOpenAuth: (reason?: string) => void;
 }
 
@@ -190,14 +190,46 @@ export const DownloadPage: React.FC<DownloadPageProps> = ({
         <h2 className="lg:col-span-4 font-display font-bold uppercase leading-[0.88] text-5xl">
           BROWSER
         </h2>
-        <div className="lg:col-span-5 text-sm text-[#A0A3A8]">
-          Play Atomic Frontline directly in WebGL2 without downloading any installer.
+        <div className="lg:col-span-5 text-sm text-[#A0A3A8] space-y-2">
+          <p>
+            Play Atomic Frontline directly in WebGL2 (auto-horizontal on mobile) without downloading any installer — including <b className="text-[#F3F3F3]">Clash Squad</b> with live AI voice teammates (Arin, Kiro, Niko, Rian).
+          </p>
+          <p className="text-xs font-mono text-[#D6A34A] break-all">
+            Browser URL:{' '}
+            <a
+              href="https://atomic-frontline.vercel.app/play.html"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline hover:text-[#EBC06D]"
+            >
+              https://atomic-frontline.vercel.app/play.html
+            </a>
+          </p>
+          <p className="text-xs font-mono text-[#D6A34A] break-all">
+            Clash Squad (AI Voice):{' '}
+            <a
+              href="https://atomic-frontline.vercel.app/play.html?mode=strike-squad"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline hover:text-[#EBC06D]"
+            >
+              https://atomic-frontline.vercel.app/play.html?mode=strike-squad
+            </a>
+          </p>
         </div>
-        <div className="lg:col-span-3 lg:text-right">
+        <div className="lg:col-span-3 lg:text-right flex flex-col sm:flex-row lg:flex-col gap-2.5 lg:items-end">
           <button
             type="button"
-            onClick={onPlayBrowser}
-            className="af-btn-secondary h-12 px-7 text-base inline-flex items-center gap-2"
+            onClick={() => onPlayBrowser('/play.html?mode=strike-squad')}
+            className="af-btn-primary h-12 px-6 text-sm inline-flex items-center justify-center gap-2"
+          >
+            <Play className="w-4 h-4 fill-current" />
+            {user ? 'PLAY CLASH SQUAD (AI)' : 'SIGN IN & PLAY CLASH AI'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onPlayBrowser('/play.html')}
+            className="af-btn-secondary h-11 px-6 text-sm inline-flex items-center justify-center gap-2"
           >
             <Play className="w-4 h-4 fill-current text-[#D6A34A]" />
             {user ? 'PLAY IN BROWSER' : 'SIGN IN & PLAY'}

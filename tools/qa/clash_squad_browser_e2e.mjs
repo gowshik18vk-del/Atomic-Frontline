@@ -18,7 +18,7 @@ import { chromium } from 'playwright';
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const PORT = 4573;
-const BASE_URL = `http://127.0.0.1:${PORT}/play.html`;
+const BASE_URL = `http://127.0.0.1:${PORT}/play?mode=strike-squad`;
 
 function waitForServer(url, timeoutMs = 30_000) {
   const start = Date.now();
@@ -145,7 +145,14 @@ async function run() {
     await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.__game?.menu && window.__game?.match && window.__game?.clashAi, null, { timeout: 180_000 });
     await page.waitForFunction(() => !document.getElementById('loading'), null, { timeout: 180_000 });
-    console.log('clash_squad_browser_e2e: game booted');
+    console.log('clash_squad_browser_e2e: game booted via /play?mode=strike-squad');
+
+    const preselected = await page.evaluate(() => ({
+      map: window.__game.selectedMap,
+      mpMode: window.__game.multiplayer?.selectedMode,
+    }));
+    assert.equal(preselected.map, 'dockyard');
+    assert.equal(preselected.mpMode, 'strike-squad');
 
     // Start Clash Squad
     const clashState = await page.evaluate(async () => {

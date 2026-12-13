@@ -250,17 +250,18 @@ export const App: React.FC = () => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  const launchBrowserGame = useCallback(() => {
+  const launchBrowserGame = useCallback((nextTarget?: unknown) => {
+    const target = typeof nextTarget === 'string' && nextTarget.startsWith('/play') ? nextTarget : '/play.html';
     const activeUser = user || auth?.currentUser || null;
     if (!activeUser) {
-      savePostAuthIntent({ type: 'play', next: '/play.html' });
+      savePostAuthIntent({ type: 'play', next: target });
       setAuthModal({
         open: true,
         reason: 'Authentication is required to play Atomic Frontline in your browser.',
       });
       return;
     }
-    void enterBrowserGame(activeUser, '/play.html');
+    void enterBrowserGame(activeUser, target);
   }, [user, enterBrowserGame]);
 
   const handleRequestDownload = useCallback(

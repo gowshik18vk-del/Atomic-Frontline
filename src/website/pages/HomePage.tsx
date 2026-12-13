@@ -25,7 +25,7 @@ interface HomePageProps {
   updates: UpdatePost[];
   gallery: GalleryItem[];
   onNavigate: (path: RoutePath) => void;
-  onPlayBrowser: () => void;
+  onPlayBrowser: (target?: string) => void;
   onOpenLightbox: (items: GalleryItem[], index: number) => void;
 }
 
@@ -267,21 +267,31 @@ export const HomePage: React.FC<HomePageProps> = ({
                 <div className="p-7 sm:p-8 flex-1 flex flex-col justify-between gap-6">
                   <div className="space-y-3">
                     <h3 className="font-display text-4xl font-extrabold uppercase text-[#F3F3F3]">
-                      STRIKE SQUAD // 4V4 CLASH
+                      CLASH SQUAD // AI VOICE TEAMMATES
                     </h3>
                     <p className="text-sm sm:text-base text-[#A0A3A8] leading-relaxed">
-                      Round-based 4v4 tactical combat inside Dockyard Harbor. Spend earned match credits during the pre-round buy phase to equip rifles, SMGs, armor, and frag grenades, then contest tight industrial lanes. Custom lobbies also support Free For All (8 players), Gun Game, TDM, and 1v1 Duel.
+                      Round-based tactical combat inside Dockyard Harbor alongside four voice-responsive AI teammates (Arin, Kiro, Niko, and Rian) directly in your browser. Spend earned match credits during the pre-round buy phase, coordinate by name or squad callout, and contest tight industrial lanes.
                     </p>
                   </div>
-                  <div className="grid grid-cols-2 gap-4 pt-4 border-t border-[#F3F3F3]/10 text-xs font-tactical uppercase tracking-[0.15em]">
-                    <div>
-                      <span className="text-[#A0A3A8] block">Structure</span>
-                      <span className="text-sm font-bold text-[#F3F3F3]">Round Economy &amp; Buy Phase</span>
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 gap-4 pt-4 border-t border-[#F3F3F3]/10 text-xs font-tactical uppercase tracking-[0.15em]">
+                      <div>
+                        <span className="text-[#A0A3A8] block">AI Squad</span>
+                        <span className="text-sm font-bold text-[#F3F3F3]">Arin · Kiro · Niko · Rian</span>
+                      </div>
+                      <div>
+                        <span className="text-[#A0A3A8] block">Custom Rulesets</span>
+                        <span className="text-sm font-bold text-[#F3F3F3]">FFA · Gun Game · TDM · 1v1</span>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-[#A0A3A8] block">Custom Rulesets</span>
-                      <span className="text-sm font-bold text-[#F3F3F3]">FFA · Gun Game · TDM · 1v1</span>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onPlayBrowser('/play.html?mode=strike-squad')}
+                      className="af-btn-primary h-10 px-5 text-xs inline-flex items-center gap-2"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      PLAY CLASH SQUAD IN BROWSER
+                    </button>
                   </div>
                 </div>
               </article>
@@ -572,7 +582,7 @@ export const HomePage: React.FC<HomePageProps> = ({
           <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
             <button
               type="button"
-              onClick={onPlayBrowser}
+              onClick={() => onPlayBrowser()}
               className="af-btn-primary h-13 px-8 inline-flex items-center gap-2.5 text-base"
             >
               <Play className="w-4 h-4 fill-current" />

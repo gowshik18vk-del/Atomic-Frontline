@@ -129,6 +129,11 @@ export class Menu {
     this.socialNotice = '';
     this.activeDrawer = null; // 'squad' | 'friends' | 'mode' | null
     this.pendingPrivateRoomCode = new URLSearchParams(location.search).get('room')?.trim() || '';
+    const requestedMode = (new URLSearchParams(location.search).get('mode') || '').trim().toLowerCase();
+    if (requestedMode === 'strike-squad' || requestedMode === 'clash-squad') {
+      game.selectedMap = 'dockyard';
+      game.multiplayer?.setPartyMode?.('strike-squad', 'dockyard');
+    }
     this.eventsTab = 'draw';
     this.armoryTab = 'primary'; // 'primary' | 'secondary'
 
