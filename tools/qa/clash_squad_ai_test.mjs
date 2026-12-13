@@ -25,8 +25,10 @@ import {
   encodeWavFromInt16,
 } from '../../src/ai/ClashSquadVoiceClient.js';
 import {
+  getGeminiApiKeys,
   handleClashAiConverse,
   handleClashAiStatus,
+  resetClashAiKeyState,
 } from '../../api/_lib/clashAi.js';
 
 function mockReq({ method = 'GET', url = '/api/clash-ai/status', headers = {}, body = null } = {}) {
@@ -314,8 +316,64 @@ async function runTests() {
       resDup
     );
     assert.equal(resDup.json().reason, 'duplicate');
+
+    // 6. Multi-key automatic rate-limit failover test
+    resetClashAiKeyState();
+    process.env.GEMINI_API_KEY = 'fake-primary-key';
+    process.env.GEMINI_API_KEY_2 = 'fake-backup-key';
+    assert.deepEqual(getGeminiApiKeys(), ['fake-primary-key', 'fake-backup-key']);
+
+    {
+      const stRes = mockRes();
+      await handleClashAiStatus(mockReq({ method: 'GET' }), stRes);
+      assert.equal(stRes.json().keyCount, 2);
+    }
+
+    const usedKeys = [];
+    const savedMockFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const used = init?.headers?.['x-goog-api-key'];
+      usedKeys.push(used);
+      if (used === 'fake-primary-key') {
+        return {
+          ok: false,
+          status: 429,
+          headers: new Headers({ 'retry-after': '30' }),
+          json: async () => ({ error: { message: 'Quota exceeded' } }),
+        };
+      }
+      return savedMockFetch(url, init);
+    };
+
+    const resFailover = mockRes();
+    await handleClashAiConverse(
+      mockReq({
+        method: 'POST',
+        url: '/api/clash-ai/converse',
+        body: {
+          textInput: 'Arin, check left!',
+          gameContext: {
+            mode: 'Clash Squad',
+            round: 3,
+            phase: 'live',
+            teammates: DEFAULT_CLASH_TEAMMATES.map((t) => ({ id: t.id, name: t.name, alive: true, hp: 200 })),
+          },
+        },
+      }),
+      resFailover
+    );
+    assert.equal(resFailover.statusCode, 200);
+    const failoverTurns = resFailover.text().trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.type === 'turn');
+    assert.equal(failoverTurns.length, 1);
+    assert.equal(failoverTurns[0].teammateId, 'arin');
+    assert.ok(usedKeys.includes('fake-primary-key'), 'Should try primary key first');
+    assert.ok(usedKeys.includes('fake-backup-key'), 'Should automatically switch to backup key on 429');
+    // Subsequent call in the same request should stay on healthy backup key without hitting rate-limited key 1 again
+    assert.equal(usedKeys.filter((k) => k === 'fake-primary-key').length, 1);
   } finally {
     globalThis.fetch = origFetch;
+    resetClashAiKeyState();
+    delete process.env.GEMINI_API_KEY_2;
     if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevKey;
   }

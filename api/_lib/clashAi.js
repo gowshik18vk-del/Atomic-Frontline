@@ -16,9 +16,72 @@ const DEDUP_WINDOW_MS = 2_500;
 
 const rateBuckets = new Map();
 const recentHashes = new Map();
+const keyCooldownUntil = new Map();
+let activeKeyIndex = 0;
 
-function getGeminiApiKey() {
-  return String(process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY || '').trim();
+export function getGeminiApiKeys() {
+  const rawList = [];
+  const multi = String(process.env.GEMINI_API_KEYS || '').trim();
+  if (multi) {
+    for (const part of multi.split(/[\s,;]+/)) {
+      const k = part.trim();
+      if (k) rawList.push(k);
+    }
+  }
+  const singleEnvNames = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEY_1',
+    'GEMINI_API_KEY_2',
+    'GEMINI_API_KEY_3',
+    'GEMINI_API_KEY_4',
+    'GEMINI_API_KEY_5',
+    'GOOGLE_GENERATIVE_AI_API_KEY',
+    'GOOGLE_GENERATIVE_AI_API_KEY_2',
+    'GOOGLE_GENERATIVE_AI_API_KEY_3',
+  ];
+  for (const name of singleEnvNames) {
+    const val = String(process.env[name] || '').trim();
+    if (val) rawList.push(val);
+  }
+  return [...new Set(rawList)];
+}
+
+export function resetClashAiKeyState() {
+  keyCooldownUntil.clear();
+  activeKeyIndex = 0;
+}
+
+function getOrderedApiKeys() {
+  const keys = getGeminiApiKeys();
+  if (keys.length <= 1) return keys;
+  const now = Date.now();
+  const start = activeKeyIndex % keys.length;
+  const rotated = [];
+  for (let i = 0; i < keys.length; i++) {
+    rotated.push(keys[(start + i) % keys.length]);
+  }
+  const healthy = rotated.filter((k) => (keyCooldownUntil.get(k) || 0) <= now);
+  const cooling = rotated
+    .filter((k) => (keyCooldownUntil.get(k) || 0) > now)
+    .sort((a, b) => (keyCooldownUntil.get(a) || 0) - (keyCooldownUntil.get(b) || 0));
+  return [...healthy, ...cooling];
+}
+
+function shouldFailoverError(err) {
+  const s = Number(err?.status);
+  if (!Number.isFinite(s) || s === 0) return true; // network error / timeout
+  return s === 429 || s === 401 || s === 403 || s >= 500;
+}
+
+function cooldownMsForError(err) {
+  const s = Number(err?.status);
+  if (s === 429) {
+    const ra = Number(err?.retryAfterSec);
+    if (Number.isFinite(ra) && ra > 0) return Math.min(300_000, Math.max(15_000, ra * 1000));
+    return 60_000;
+  }
+  if (s === 401 || s === 403) return 300_000;
+  return 15_000;
 }
 
 function getClientIp(req) {
@@ -192,7 +255,7 @@ function sanitizeContextsByTeammate(raw, teammates) {
   return out;
 }
 
-async function callGemini(model, body, apiKey, timeoutMs = 15_000) {
+async function callGeminiSingle(model, body, apiKey, timeoutMs = 15_000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -211,6 +274,8 @@ async function callGemini(model, body, apiKey, timeoutMs = 15_000) {
       const msg = json?.error?.message || `Gemini API returned HTTP ${response.status}`;
       const err = new Error(msg);
       err.status = response.status;
+      const ra = response.headers?.get?.('retry-after');
+      if (ra) err.retryAfterSec = Number(ra);
       throw err;
     }
     return json;
@@ -219,8 +284,37 @@ async function callGemini(model, body, apiKey, timeoutMs = 15_000) {
   }
 }
 
+async function callGemini(model, body, timeoutMs = 15_000) {
+  const allKeys = getGeminiApiKeys();
+  const candidates = getOrderedApiKeys();
+  if (!candidates.length) {
+    throw Object.assign(new Error('GEMINI_API_KEY is not configured on the server.'), { status: 503 });
+  }
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const key = candidates[i];
+    try {
+      const res = await callGeminiSingle(model, body, key, timeoutMs);
+      const idx = allKeys.indexOf(key);
+      if (idx >= 0) activeKeyIndex = idx;
+      keyCooldownUntil.delete(key);
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (!shouldFailoverError(err) || i === candidates.length - 1) {
+        throw err;
+      }
+      keyCooldownUntil.set(key, Date.now() + cooldownMsForError(err));
+      const nextKey = candidates[i + 1];
+      const nextIdx = allKeys.indexOf(nextKey);
+      if (nextIdx >= 0) activeKeyIndex = nextIdx;
+    }
+  }
+  throw lastErr || new Error('All Gemini API keys failed.');
+}
+
 async function analyzePlayerInput({
-  apiKey,
   audioBase64,
   audioMimeType,
   textInput,
@@ -282,7 +376,6 @@ async function analyzePlayerInput({
         ...(/2\.5/.test(DEFAULT_CONVERSE_MODEL) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     },
-    apiKey,
     14_000
   );
 
@@ -313,7 +406,6 @@ function formatGameContextForPrompt(gameContext) {
 }
 
 async function generateTeammateReply({
-  apiKey,
   teammate,
   transcript,
   routingMode,
@@ -373,7 +465,6 @@ async function generateTeammateReply({
         ...(/2\.5/.test(DEFAULT_CONVERSE_MODEL) ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       },
     },
-    apiKey,
     12_000
   );
 
@@ -392,7 +483,7 @@ function parseSampleRateFromMime(mimeType) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 24000;
 }
 
-async function synthesizeTeammateVoice({ apiKey, text, voiceName }) {
+async function synthesizeTeammateVoice({ text, voiceName }) {
   try {
     const res = await callGemini(
       DEFAULT_TTS_MODEL,
@@ -414,7 +505,6 @@ async function synthesizeTeammateVoice({ apiKey, text, voiceName }) {
           },
         },
       },
-      apiKey,
       16_000
     );
 
@@ -444,9 +534,10 @@ export async function handleClashAiStatus(req, res) {
   if (req.method !== 'GET') {
     return writeJsonResponse(res, 405, { error: 'Method not allowed.' });
   }
-  const configured = Boolean(getGeminiApiKey());
+  const keys = getGeminiApiKeys();
   return writeJsonResponse(res, 200, {
-    configured,
+    configured: keys.length > 0,
+    keyCount: keys.length,
     converseModel: DEFAULT_CONVERSE_MODEL,
     ttsModel: DEFAULT_TTS_MODEL,
     teammates: normalizeClashTeammates().map((t) => ({
@@ -469,8 +560,8 @@ export async function handleClashAiConverse(req, res) {
     return writeJsonResponse(res, err?.status || 401, { error: err?.message || 'Unauthorized.' });
   }
 
-  const apiKey = getGeminiApiKey();
-  if (!apiKey) {
+  const keys = getGeminiApiKeys();
+  if (!keys.length) {
     return writeJsonResponse(res, 503, {
       error: 'GEMINI_API_KEY is not configured on the server.',
       code: 'AI_UNCONFIGURED',
@@ -521,7 +612,6 @@ export async function handleClashAiConverse(req, res) {
 
   try {
     const parsed = await analyzePlayerInput({
-      apiKey,
       audioBase64,
       audioMimeType,
       textInput,
@@ -569,7 +659,6 @@ export async function handleClashAiConverse(req, res) {
 
     const turnPromises = targetTeammates.map(async (tm) => {
       const replyText = await generateTeammateReply({
-        apiKey,
         teammate: tm,
         transcript,
         routingMode: routing.mode,
@@ -581,7 +670,6 @@ export async function handleClashAiConverse(req, res) {
       const speech = skipTts
         ? { audioBase64: null, mimeType: null, sampleRate: 24000, ttsError: null }
         : await synthesizeTeammateVoice({
-            apiKey,
             text: replyText,
             voiceName: tm.voiceName,
           });
